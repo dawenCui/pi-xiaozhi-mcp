@@ -753,42 +753,33 @@ def create_binary_protocol2(opus_frame: bytes, timestamp_ms: int) -> bytes:
 
 async def _push_opus_to_target(stream_url: str, target_url: str):
     """后台任务：ffmpeg 转码电台流 → WebSocket 推送 raw Opus 帧到 StackChan。
-    
+
     架构：
-    - ffmpeg 输出 raw Opus 格式（20ms 帧）
+    - ffmpeg 输出 raw PCM 格式（20ms 帧）
     - 用 BinaryProtocol2 封装后通过 WebSocket 发送
     - StackChan 端直接解码
+
+    自动重连：当源流断开或 ffmpeg 超时时，自动重新提取流地址、重启 ffmpeg、
+    重连 WebSocket 继续推流，最多连续重连 10 次。
     """
     import asyncio
     import websockets
     from urllib.parse import urlparse
-    
+
     global _current_ffmpeg_proc, _current_radio_key, _current_radio_stream_url, _push_task, _push_target_url
-    
-    # ffmpeg 输出 raw PCM 格式（16-bit signed little-endian, 16kHz, mono）
-    proc = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-i", stream_url,
-        "-ar", "16000",  # 采样率 16kHz
-        "-ac", "1",      # 单声道
-        "-f", "s16le",   # 16-bit signed little-endian
-        "-",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _current_ffmpeg_proc = proc
-    
+
     # 转换 HTTP URL 为 WebSocket URL
     parsed = urlparse(target_url)
     ws_scheme = "wss" if parsed.scheme == "https" else "ws"
     ws_url = f"{ws_scheme}://{parsed.netloc}/audio"
-    
+
     byte_count = 0
     frame_count = 0
     timestamp_ms = 0
-    
+
     # PCM 帧大小：20ms * 16kHz * 2 bytes = 640 bytes
-    pcm_frame_size = 640  # 20ms of 16kHz 16-bit mono audio
-    
+    pcm_frame_size = 640  # 20ms of 16kHz 16-bit mono
+
     # 初始化 Opus 编码器
     try:
         import opuslib
@@ -798,61 +789,122 @@ async def _push_opus_to_target(stream_url: str, target_url: str):
         print(f"[ERROR] opuslib 未安装，无法编码 Opus", flush=True)
         logger.error("opuslib not installed")
         return
-    
+
+    # 重连参数
+    max_reconnects = 10
+    reconnect_count = 0
+    reconnect_delay = 2  # 重连间隔秒数
+    current_stream_url = stream_url
+
     try:
-        # 连接到 StackChan WebSocket server
-        print(f"[DEBUG] 准备连接 WebSocket: {ws_url}", flush=True)
-        logger.info("连接到 WebSocket: %s", ws_url)
-        async with websockets.connect(
-            ws_url,
-            ping_interval=None,
-            close_timeout=5,
-        ) as ws:
-            print(f"[DEBUG] WebSocket 连接已建立", flush=True)
-            logger.info("WebSocket 连接已建立")
-            
-            # 持续读取 ffmpeg 输出并推送
-            while True:
-                # 读取 PCM 数据块（20ms）
-                pcm_data = await asyncio.wait_for(proc.stdout.readexactly(pcm_frame_size), timeout=15.0)
-                
-                if not pcm_data:
-                    print(f"[DEBUG] ffmpeg 输出结束", flush=True)
-                    logger.info("ffmpeg 输出结束")
-                    break
-                
-                byte_count += len(pcm_data)
-                
-                # 用 Opus 编码器编码 PCM
-                try:
-                    opus_frame = opus_encoder.encode(pcm_data, pcm_frame_size // 2)  # frame_size in samples
-                except Exception as e:
-                    print(f"[ERROR] Opus 编码失败: {e}", flush=True)
-                    logger.error("Opus encode failed: %s", e)
-                    continue
-                
-                # 封装成 BinaryProtocol2
-                bp2_frame = create_binary_protocol2(opus_frame, timestamp_ms)
-                await ws.send(bp2_frame)
-                
-                frame_count += 1
-                # 每帧 20ms
-                timestamp_ms += 20
-                
-                if frame_count % 100 == 0:
-                    print(f"[DEBUG] 已发送 {frame_count} 帧, timestamp={timestamp_ms}ms", flush=True)
-                    logger.info("已发送 %d 帧, timestamp=%dms", frame_count, timestamp_ms)
-        
-        logger.info("推流结束，共发送 %d 帧 (%d bytes)", frame_count, byte_count)
-    except asyncio.TimeoutError:
-        logger.info("ffmpeg 15秒未产出数据")
-    except websockets.exceptions.ConnectionClosed as e:
-        logger.info("WebSocket 连接关闭: code=%d, reason=%s", e.code, e.reason)
+        while reconnect_count <= max_reconnects:
+            # ── 阶段 1：启动 ffmpeg ──
+            if reconnect_count > 0:
+                # 重新提取流地址（旧的可能已失效）
+                page_url = _RADIO_URLS.get(_current_radio_key)
+                if page_url:
+                    new_url = await _extract_stream_url(page_url)
+                    if new_url:
+                        current_stream_url = new_url
+                        logger.info("重连 #%d：新流地址 %s", reconnect_count, current_stream_url)
+                    else:
+                        logger.warning("重连 #%d：无法提取新流地址，沿用旧地址", reconnect_count)
+                print(f"[DEBUG] 重连 #{reconnect_count}，启动 ffmpeg: {current_stream_url}", flush=True)
+
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-reconnect", "1", "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+                "-i", current_stream_url,
+                "-ar", "16000",
+                "-ac", "1",
+                "-f", "s16le",
+                "-",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _current_ffmpeg_proc = proc
+            logger.info("ffmpeg 已启动 (reconnect=%d)", reconnect_count)
+
+            # ── 阶段 2：连接 WebSocket 并推流 ──
+            try:
+                print(f"[DEBUG] 连接 WebSocket: {ws_url}", flush=True)
+                async with websockets.connect(
+                    ws_url,
+                    ping_interval=None,
+                    close_timeout=5,
+                ) as ws:
+                    print(f"[DEBUG] WebSocket 已建立", flush=True)
+                    logger.info("WebSocket 连接已建立")
+
+                    # 持续读取 ffmpeg 输出并推送
+                    while True:
+                        pcm_data = await asyncio.wait_for(
+                            proc.stdout.readexactly(pcm_frame_size), timeout=15.0
+                        )
+
+                        if not pcm_data:
+                            print(f"[DEBUG] ffmpeg 输出结束", flush=True)
+                            logger.info("ffmpeg 输出结束")
+                            break
+
+                        byte_count += len(pcm_data)
+
+                        try:
+                            opus_frame = opus_encoder.encode(pcm_data, pcm_frame_size // 2)
+                        except Exception as e:
+                            print(f"[ERROR] Opus 编码失败: {e}", flush=True)
+                            logger.error("Opus encode failed: %s", e)
+                            continue
+
+                        bp2_frame = create_binary_protocol2(opus_frame, timestamp_ms)
+                        await ws.send(bp2_frame)
+
+                        frame_count += 1
+                        timestamp_ms += 20
+
+                        if frame_count % 100 == 0:
+                            print(f"[DEBUG] 已发送 {frame_count} 帧, timestamp={timestamp_ms}ms", flush=True)
+                            logger.info("已发送 %d 帧, timestamp=%dms", frame_count, timestamp_ms)
+
+                # WebSocket 正常关闭 → 可能是 StackChan 主动断开（触摸中断）
+                logger.info("WebSocket 连接正常关闭，停止推流")
+                break
+
+            except asyncio.TimeoutError:
+                # ffmpeg 15 秒没产出数据 → 源流可能断了，尝试重连
+                logger.warning("ffmpeg 15秒未产出数据，准备重连 (reconnect=%d/%d)",
+                               reconnect_count + 1, max_reconnects)
+            except websockets.exceptions.ConnectionClosed as e:
+                # WebSocket 被对端关闭 → 如果是 StackChan 触摸中断，不重连
+                logger.info("WebSocket 连接关闭: code=%d, reason=%s", e.code, e.reason)
+                break
+            except Exception as e:
+                logger.exception("推流异常: %s", e)
+            finally:
+                # 确保 ffmpeg 进程被清理
+                if proc.returncode is None:
+                    proc.kill()
+                    try:
+                        await proc.wait()
+                    except Exception:
+                        pass
+                _current_ffmpeg_proc = None
+
+            # ── 阶段 3：等待后重连 ──
+            reconnect_count += 1
+            if reconnect_count <= max_reconnects:
+                print(f"[DEBUG] {reconnect_delay}秒后重连 (#{reconnect_count}/{max_reconnects})", flush=True)
+                logger.info("%d秒后重连 #%d/%d", reconnect_delay, reconnect_count, max_reconnects)
+                await asyncio.sleep(reconnect_delay)
+
+        if reconnect_count > max_reconnects:
+            logger.warning("已达最大重连次数 %d，停止推流", max_reconnects)
+
+        logger.info("推流结束，共发送 %d 帧 (%d bytes)，重连 %d 次", frame_count, byte_count, reconnect_count)
+
     except Exception as e:
-        logger.exception("推流异常: %s", e)
+        logger.exception("推流主循环异常: %s", e)
     finally:
-        if proc.returncode is None:
-            proc.kill()
         _current_ffmpeg_proc = None
         _current_radio_key = None
         _current_radio_stream_url = None
