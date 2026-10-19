@@ -16,7 +16,7 @@
   PI_EXTRA_ARGS  — pi 额外参数（如 --model deepseek/deepseek-v4-pro）
   PI_SYNC_TIMEOUT — 同步等待秒数（默认 4）
 """
-# 让所有类型注解（如 list[str]、X | None）都按“字符串”处理，不急着求值；
+# 让所有类型注解（如 list[str]、X | None）都按"字符串"处理，不急着求值；
 # 这样可以在类/函数定义之前引用还未定义的名称，也能用新语法。
 from __future__ import annotations
 
@@ -35,6 +35,10 @@ import sys
 
 # 从 mcp 库导入 MCPServer，用来注册 pi_* 这几个工具。
 from mcp.server.mcpserver import MCPServer
+
+# FastAPI：用于 /pending HTTP 端点，供 StackChan 设备轮询。
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse, StreamingResponse
 
 # ── 配置 ─────────────────────────────────────────────────────────────
 # pi 可执行文件路径：优先取环境变量 PI_BIN，没配就用 PATH 里的 "pi"。
@@ -126,32 +130,75 @@ _stop_requested_gen = 0
 # 保存后台任务引用，避免 create_task 返回的 task 被 GC 导致收尾丢失。
 _background_tasks: set[asyncio.Task] = set()
 
-# FIFO 结果队列：仅保存「后台」任务结果，供 pi_check_results 按 FIFO 取用。
-_completed: collections.deque[tuple[str, bool, str]] = collections.deque()
+# FIFO 结果队列：保存任务结果和通知，供 pi_check_results 和 /pending 消费。
+# 每个元素: {"type": str, "desc": str, "output": str, "ok": bool, "processed": bool}
+_results: collections.deque[dict] = collections.deque()
+MAX_RESULTS = 100  # 队列最大容量
 
 
 def _is_stopped(gen: int) -> bool:
     """判断指定代际的任务是否已被用户请求终止。
 
-    为什么按代际判断：pi_stop 只终止“当时正在跑的那一代”，
+    为什么按代际判断：pi_stop 只终止"当时正在跑的那一代"，
     新任务有不同的 gen，不能误判成被终止。
     """
-    # 若记录的“被终止代际”等于当前代际，说明这个任务被用户要求中止了。
+    # 若记录的"被终止代际"等于当前代际，说明这个任务被用户要求中止了。
     return _stop_requested_gen == gen
 
 
-def _complete_task(desc: str, ok: bool, output: str) -> None:
-    """把后台任务结果写入队列，供 pi_check_results 按 FIFO 取用。
+def _determine_type(output: str) -> str:
+    """根据 output 前缀判断结果类型。
 
-    为什么只写后台结果：同步结果已经直接念给用户了，再入队会导致
-    用户之后问“结果呢”时又听一遍旧答案。
+    - [DECIDE] → decide（需要用户决策）
+    - [PERMISSION] → permission（需要用户授权）
+    - [CLARIFY] → clarify（需要用户澄清）
+    - 其他（包括 [RESULT] 和无前缀）→ result
     """
-    # 拼一个人类可读的状态词，用于日志。
-    status = "OK" if ok else "FAIL"
-    # 结果三元组 (描述, 是否成功, 输出) 追加到 FIFO 队列尾部。
-    _completed.append((desc, ok, output))
+    if output.startswith("[DECIDE]"):
+        return "decide"
+    if output.startswith("[PERMISSION]"):
+        return "permission"
+    if output.startswith("[CLARIFY]"):
+        return "clarify"
+    return "result"
+
+
+def _ensure_capacity() -> None:
+    """确保队列不超过 MAX_RESULTS。
+
+    优先清理 processed==True 的条目；如果还满，丢弃最老的未处理条目。
+    """
+    if len(_results) < MAX_RESULTS:
+        return
+    # 先清理已处理的条目
+    processed_items = [item for item in _results if item["processed"]]
+    for item in processed_items:
+        _results.remove(item)
+    # 如果还满，丢弃最老的未处理条目
+    while len(_results) >= MAX_RESULTS:
+        _results.popleft()
+
+
+def _complete_task(desc: str, ok: bool, output: str) -> None:
+    """把任务结果写入队列，供 pi_check_results 和 /pending 消费。
+
+    根据 output 前缀确定类型：result/decide/permission/clarify。
+    """
+    # 确保队列有空间
+    _ensure_capacity()
+    # 确定类型
+    result_type = _determine_type(output)
+    # 写入队列
+    _results.append({
+        "type": result_type,
+        "desc": desc,
+        "output": output,
+        "ok": ok,
+        "processed": False,
+    })
     # 日志只截取前 40 个字符，避免超长描述刷屏。
-    logger.info("task done [%s]: %s", status, desc[:40])
+    status = "OK" if ok else "FAIL"
+    logger.info("task done [%s][%s]: %s", result_type, status, desc[:40])
 
 
 def _reset_runtime_state(gen: int | None = None) -> None:
@@ -162,7 +209,7 @@ def _reset_runtime_state(gen: int | None = None) -> None:
     """
     # 声明要修改的是模块级全局变量（否则会被当成局部变量赋值）。
     global _pi_busy, _current_proc, _current_task
-    # 防竞态核心：如果这次复位属于“上一代”任务，而已经有新任务启动了，
+    # 防竞态核心：如果这次复位属于"上一代"任务，而已经有新任务启动了，
     # 就什么都不做，避免把新任务的状态清掉。
     if gen is not None and gen != _generation:
         return
@@ -199,7 +246,7 @@ def _decode_result(
 ) -> tuple[bool, str]:
     """把已结束进程的输出转成 (成功?, 文本)。
 
-    为什么抽这个函数：同步路径和后台路径都要做同一套“看退出码 + 解码输出”，
+    为什么抽这个函数：同步路径和后台路径都要做同一套"看退出码 + 解码输出"，
     抽出来避免两处写重、以后改错一边。
     """
     # 退出码非 0 表示失败。
@@ -224,7 +271,7 @@ async def _run_pi_sync(
         (成功?, 输出文本或 "__TIMEOUT__", 超时时的存活进程或 None)
 
     为什么超时不杀：pi 的任务（比如写文章）只是慢，杀掉就白跑了；
-    这里把它交给后台继续跑，只把“正在处理”的回执先返回给 LLM。
+    这里把它交给后台继续跑，只把"正在处理"的回执先返回给 LLM。
     """
     # 声明要修改两个模块级全局变量。
     global _current_proc, _current_task
@@ -298,7 +345,7 @@ async def _wait_for_proc(
 ) -> tuple[bool, str]:
     """等待一个已在后台运行的进程结束，并收集其输出。
 
-    这是“同步阶段超时后”的收尾函数：进程还在跑，这里继续等到它结束。
+    这是"同步阶段超时后"的收尾函数：进程还在跑，这里继续等到它结束。
     """
     try:
         # 再次 communicate() 等待进程结束；后台最多再等 timeout 秒。
@@ -344,7 +391,7 @@ def _spawn_background_wait(
 
 # ── 工具定义 ──────────────────────────────────────────────────────────
 
-# 注册 pi_ask 工具；description 是给 LLM 看的“使用说明书”，越具体 LLM 越会用。
+# 注册 pi_ask 工具；description 是给 LLM 看的"使用说明书"，越具体 LLM 越会用。
 @mcp.tool(description=(
     f"调用本地 Pi Agent 执行任务（统一入口）。\n"
     f"先同步等待 {PI_SYNC_TIMEOUT} 秒，出结果直接返回；超时自动转后台，"
@@ -359,6 +406,7 @@ async def pi_ask(task: str) -> str:
     """执行任务的统一入口：同步优先，超时自动转后台。"""
     # 声明要修改两个模块级全局变量。
     global _pi_busy, _generation
+
     # 检查与置位之间没有 await，保证单线程事件循环内原子。
     # 为什么原子很关键：如果两个请求同时进来，都先 await 再检查，
     # 就可能都通过检查、同时启动两个 pi，导致有状态会话互相污染。
@@ -367,7 +415,7 @@ async def pi_ask(task: str) -> str:
 
     # 抢到锁：置位 busy，表示现在有任务在跑。
     _pi_busy = True
-    # 代际 +1，本次任务的“身份号”就是新值。
+    # 代际 +1，本次任务的"身份号"就是新值。
     _generation += 1
     my_gen = _generation
     try:
@@ -382,7 +430,7 @@ async def pi_ask(task: str) -> str:
     if output == "__TIMEOUT__":
         # 把还在跑的进程交给后台协程收尾；busy 标志也一并由它持有到结束。
         _spawn_background_wait(timed_out_proc, task, my_gen)
-        # 只回一句“正在处理”，让 LLM 尽快转成语音，不要等结果。
+        # 只回一句"正在处理"，让 LLM 尽快转成语音，不要等结果。
         desc = task[:30]
         return f"Pai 正在处理「{desc}」，稍后问我结果"
 
@@ -403,25 +451,33 @@ async def pi_ask(task: str) -> str:
 # 注册 pi_check_results 工具；没有参数，所以 description 由 docstring 自动生成。
 @mcp.tool()
 async def pi_check_results() -> str:
-    """检查 Pi 后台任务是否完成，FIFO 取下一个结果，取完即消。
+    """检查 Pi 后台任务是否完成，取最近 5 条结果，标记为已处理。
 
-    为什么 FIFO：先完成的任务先被取走，符合“我上次问的结果”直觉；
-    取完就删，避免下次又问到旧结果。
+    从队列尾部取最近 5 条，标记 processed=True，返回内容。
     """
-    # 队列为空说明没有后台结果可给。
-    if not _completed:
+    if not _results:
         return "暂时没有完成的任务"
 
-    # popleft 从左边取最早的，天然 FIFO。
-    desc, ok, output = _completed.popleft()
-    # 状态词。
-    status = "成功" if ok else "失败"
-    # 拼返回文本：状态 + 任务描述 + 空行 + 输出。
-    text = f"[{status}] {desc}\n\n{output or '（无输出）'}"
+    # 取最近 5 条（从尾部取）
+    latest = list(_results)[-5:]
+    # 标记为已处理
+    for item in latest:
+        item["processed"] = True
+
+    # 拼接返回文本
+    parts = []
+    for item in latest:
+        status = "成功" if item["ok"] else "失败"
+        desc = item["desc"]
+        output = item["output"] or "（无输出）"
+        parts.append(f"[{status}] {desc}\n\n{output}")
+
+    text = "\n\n---\n\n".join(parts)
 
     # 太长就截短，防止 TTS 读太久。
     if len(text) > MAX_RESULT_CHARS:
         text = text[:RESULT_TRUNCATED] + "\n\n（结果较长，已截短）"
+    
     return text
 
 
@@ -444,7 +500,7 @@ async def pi_status() -> str:
         # 退出码非 0 也算异常，直接返回错误。
         if proc.returncode != 0:
             return f"Pai 状态异常：版本检查退出码 {proc.returncode}"
-        # 版本号为空时显示“未知”，避免返回一个空串。
+        # 版本号为空时显示"未知"，避免返回一个空串。
         version = stdout.decode(errors="replace").strip() or "未知"
     except FileNotFoundError:
         # pi 命令不存在。
@@ -458,10 +514,15 @@ async def pi_status() -> str:
 
     # 把 busy 布尔转成中文。
     busy = "忙" if _pi_busy else "空闲"
+    # 统计未处理的 result 类型条目数
+    pending_results = sum(
+        1 for item in _results
+        if item["type"] == "result" and not item["processed"]
+    )
     # 汇总状态：版本、工作目录、忙闲、待取结果数。
     return (
         f"Pai 可用，版本: {version}，工作目录: {PI_WORKDIR}\n"
-        f"状态: {busy}, {len(_completed)} 个结果待查看"
+        f"状态: {busy}, {pending_results} 个结果待查看"
     )
 
 
@@ -482,8 +543,8 @@ async def pi_stop() -> str:
     # 任务描述截前 30 字，用于回执里念给用户听。
     desc = _current_task[:30]
 
-    # 记录“这一代被请求终止”，这样后台收尾时才知道是用户主动停的，
-    # 从而返回“任务已被用户终止”而不是“退出码 -9”。
+    # 记录"这一代被请求终止"，这样后台收尾时才知道是用户主动停的，
+    # 从而返回"任务已被用户终止"而不是"退出码 -9"。
     _stop_requested_gen = _generation
     # 直接杀掉当前进程。
     _kill_process(_current_proc)
@@ -494,15 +555,419 @@ async def pi_stop() -> str:
     return f"已终止「{desc}」，Pai 现在空闲"
 
 
+# ── HTTP Server（/pending 端点）────────────────────────────────────────
+
+# FastAPI 实例，供 StackChan 设备轮询待推送通知。
+http_app = FastAPI()
+
+
+@http_app.get("/pending")
+async def pending() -> JSONResponse:
+    """GET /pending：返回所有未处理的通知，标记为已处理。
+
+    符合 PENDING_API.md 契约：读即清，至多送达一次。
+    返回格式：{"items": [{"type": "<实际类型>", "message": "..."}]}
+    type 取自 _results 中的原始类型：result / decide / permission / clarify
+    """
+    # 找所有未处理的条目（所有 type）
+    unprocessed = [item for item in _results if not item["processed"]]
+
+    # 标记为已处理
+    for item in unprocessed:
+        item["processed"] = True
+
+    # 构造返回格式：保留原始 type
+    items = [
+        {"type": item["type"], "message": item["output"]}
+        for item in unprocessed
+    ]
+
+    # 打印返回的数据到日志
+    if items:
+        logger.info("/pending 返回 %d 条数据: %s", len(items), items)
+    else:
+        logger.info("/pending 返回空列表")
+
+    return JSONResponse(content={"items": items})
+
+
+# ── 电台流媒体（推模式）────────────────────────────────────────────────
+
+# 电台映射表：key -> worldradiomap 播放页
+_RADIO_URLS = {
+    "cgtn": "https://worldradiomap.com/cn/play/cgtn_english",
+    "cgtn_english": "https://worldradiomap.com/cn/play/cgtn_english",
+    "cgtn_radio": "https://worldradiomap.com/cn/play/cgtn_radio",
+    "hitfm": "https://worldradiomap.com/cn/play/hitfm",
+    "documentary": "https://worldradiomap.com/cn/play/cgtn_documentary",
+    "love": "https://worldradiomap.com/cn/play/sh_smg-love1037",
+    "love_radio": "https://worldradiomap.com/cn/play/sh_smg-love1037",
+}
+
+# 当前播放状态
+_current_radio_key: str | None = None
+_current_radio_stream_url: str | None = None
+_current_ffmpeg_proc: asyncio.subprocess.Process | None = None
+_push_task: asyncio.Task | None = None  # 推流后台任务
+_push_target_url: str | None = None  # StackChan 接收端 URL
+
+
+async def _extract_stream_url(page_url: str) -> str | None:
+    """从 worldradiomap 播放页提取真实直播流 URL。"""
+    proc = await asyncio.create_subprocess_exec(
+        "curl", "-sL", page_url, "-A", "Mozilla/5.0", "--max-time", "20",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await proc.communicate()
+    import re
+    urls = re.findall(r'https?://[^"\' <>]+\.(?:m3u8|mp3|aac)[^"\' <>]*', stdout.decode(errors="replace"))
+    return urls[0] if urls else None
+
+
+def _kill_current_ffmpeg():
+    """杀掉当前活跃的 ffmpeg 进程。"""
+    global _current_ffmpeg_proc
+    if _current_ffmpeg_proc and _current_ffmpeg_proc.returncode is None:
+        _current_ffmpeg_proc.kill()
+        logger.info("已终止 ffmpeg 进程")
+    _current_ffmpeg_proc = None
+
+
+class OggOpusParser:
+    """简单的 OGG/Opus 解析器，从 OGG 容器中提取 raw Opus 帧。"""
+    
+    def __init__(self):
+        self.buffer = bytearray()
+        self.opus_head_seen = False
+        self.opus_tags_seen = False
+        self.sample_rate = 48000  # 默认采样率
+        self.packet_count = 0
+        
+    def feed(self, data: bytes) -> list[bytes]:
+        """喂入 OGG 数据，返回提取到的 raw Opus 帧列表。"""
+        self.buffer.extend(data)
+        packets = []
+        
+        while len(self.buffer) >= 4:
+            # 查找 "OggS" 头部
+            idx = self.buffer.find(b'OggS')
+            if idx < 0:
+                # 保留最后3个字节（可能是不完整的 "OggS"）
+                self.buffer = self.buffer[-3:] if len(self.buffer) >= 3 else bytearray()
+                break
+            
+            # 丢弃 "OggS" 之前的数据
+            if idx > 0:
+                self.buffer = self.buffer[idx:]
+            
+            # 检查是否有完整的页面头部（27字节）
+            if len(self.buffer) < 27:
+                break
+            
+            # 解析页面头部
+            version = self.buffer[4]
+            if version != 0:
+                # 无效的 OGG 版本，跳过
+                self.buffer = self.buffer[1:]
+                continue
+            
+            # 获取 segment 数量和 segment table
+            num_segments = self.buffer[26]
+            
+            # 检查是否有完整的 segment table
+            if len(self.buffer) < 27 + num_segments:
+                break
+            
+            # 计算页面体大小
+            segment_table = self.buffer[27:27 + num_segments]
+            body_size = sum(segment_table)
+            
+            # 检查是否有完整的页面体
+            if len(self.buffer) < 27 + num_segments + body_size:
+                break
+            
+            # 提取页面体
+            body_start = 27 + num_segments
+            body = bytes(self.buffer[body_start:body_start + body_size])
+            
+            # 丢弃已处理的页面
+            self.buffer = self.buffer[body_start + body_size:]
+            
+            # 跳过 OpusHead 和 OpusTags
+            if not self.opus_head_seen:
+                if body.startswith(b'OpusHead'):
+                    self.opus_head_seen = True
+                    if len(body) >= 12:
+                        self.sample_rate = int.from_bytes(body[8:12], 'little')
+                    continue
+            
+            if not self.opus_tags_seen:
+                if body.startswith(b'OpusTags'):
+                    self.opus_tags_seen = True
+                    continue
+            
+            # 按 segment 分割页面体，每个 segment 是一个 Opus 帧
+            if self.opus_head_seen and self.opus_tags_seen:
+                offset = 0
+                for segment_size in segment_table:
+                    if segment_size > 0 and offset + segment_size <= len(body):
+                        frame = bytes(body[offset:offset + segment_size])
+                        packets.append(frame)
+                        self.packet_count += 1
+                    offset += segment_size
+        
+        return packets
+    
+    def create_binary_protocol2(self, opus_frame: bytes, timestamp_ms: int) -> bytes:
+        """将 raw Opus 帧封装成 BinaryProtocol2 格式。"""
+        import struct
+        # BinaryProtocol2 格式:
+        # [version:2][type:2][reserved:4][timestamp:4][payload_size:4][payload:...]
+        version = 2
+        msg_type = 0  # Opus audio
+        reserved = 0
+        payload_size = len(opus_frame)
+        
+        header = struct.pack('>HHII', version, msg_type, reserved, timestamp_ms)
+        header += struct.pack('>I', payload_size)
+        
+        return header + opus_frame
+
+
+def create_binary_protocol2(opus_frame: bytes, timestamp_ms: int) -> bytes:
+    """将 raw Opus 帧封装成 BinaryProtocol2 格式。"""
+    import struct
+    # BinaryProtocol2 格式:
+    # [version:2][type:2][reserved:4][timestamp:4][payload_size:4][payload:...]
+    version = 2
+    msg_type = 0  # Opus audio
+    reserved = 0
+    payload_size = len(opus_frame)
+    
+    header = struct.pack('>HHII', version, msg_type, reserved, timestamp_ms)
+    header += struct.pack('>I', payload_size)
+    
+    return header + opus_frame
+
+
+async def _push_opus_to_target(stream_url: str, target_url: str):
+    """后台任务：ffmpeg 转码电台流 → WebSocket 推送 raw Opus 帧到 StackChan。
+    
+    架构：
+    - ffmpeg 输出 raw Opus 格式（20ms 帧）
+    - 用 BinaryProtocol2 封装后通过 WebSocket 发送
+    - StackChan 端直接解码
+    """
+    import asyncio
+    import websockets
+    from urllib.parse import urlparse
+    
+    global _current_ffmpeg_proc, _current_radio_key, _current_radio_stream_url, _push_task, _push_target_url
+    
+    # ffmpeg 输出 raw PCM 格式（16-bit signed little-endian, 16kHz, mono）
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-i", stream_url,
+        "-ar", "16000",  # 采样率 16kHz
+        "-ac", "1",      # 单声道
+        "-f", "s16le",   # 16-bit signed little-endian
+        "-",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _current_ffmpeg_proc = proc
+    
+    # 转换 HTTP URL 为 WebSocket URL
+    parsed = urlparse(target_url)
+    ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+    ws_url = f"{ws_scheme}://{parsed.netloc}/audio"
+    
+    byte_count = 0
+    frame_count = 0
+    timestamp_ms = 0
+    
+    # PCM 帧大小：20ms * 16kHz * 2 bytes = 640 bytes
+    pcm_frame_size = 640  # 20ms of 16kHz 16-bit mono audio
+    
+    # 初始化 Opus 编码器
+    try:
+        import opuslib
+        opus_encoder = opuslib.Encoder(16000, 1, opuslib.APPLICATION_VOIP)
+        print(f"[DEBUG] Opus 编码器初始化成功", flush=True)
+    except ImportError:
+        print(f"[ERROR] opuslib 未安装，无法编码 Opus", flush=True)
+        logger.error("opuslib not installed")
+        return
+    
+    try:
+        # 连接到 StackChan WebSocket server
+        print(f"[DEBUG] 准备连接 WebSocket: {ws_url}", flush=True)
+        logger.info("连接到 WebSocket: %s", ws_url)
+        async with websockets.connect(
+            ws_url,
+            ping_interval=None,
+            close_timeout=5,
+        ) as ws:
+            print(f"[DEBUG] WebSocket 连接已建立", flush=True)
+            logger.info("WebSocket 连接已建立")
+            
+            # 持续读取 ffmpeg 输出并推送
+            while True:
+                # 读取 PCM 数据块（20ms）
+                pcm_data = await asyncio.wait_for(proc.stdout.readexactly(pcm_frame_size), timeout=15.0)
+                
+                if not pcm_data:
+                    print(f"[DEBUG] ffmpeg 输出结束", flush=True)
+                    logger.info("ffmpeg 输出结束")
+                    break
+                
+                byte_count += len(pcm_data)
+                
+                # 用 Opus 编码器编码 PCM
+                try:
+                    opus_frame = opus_encoder.encode(pcm_data, pcm_frame_size // 2)  # frame_size in samples
+                except Exception as e:
+                    print(f"[ERROR] Opus 编码失败: {e}", flush=True)
+                    logger.error("Opus encode failed: %s", e)
+                    continue
+                
+                # 封装成 BinaryProtocol2
+                bp2_frame = create_binary_protocol2(opus_frame, timestamp_ms)
+                await ws.send(bp2_frame)
+                
+                frame_count += 1
+                # 每帧 20ms
+                timestamp_ms += 20
+                
+                if frame_count % 100 == 0:
+                    print(f"[DEBUG] 已发送 {frame_count} 帧, timestamp={timestamp_ms}ms", flush=True)
+                    logger.info("已发送 %d 帧, timestamp=%dms", frame_count, timestamp_ms)
+        
+        logger.info("推流结束，共发送 %d 帧 (%d bytes)", frame_count, byte_count)
+    except asyncio.TimeoutError:
+        logger.info("ffmpeg 15秒未产出数据")
+    except websockets.exceptions.ConnectionClosed as e:
+        logger.info("WebSocket 连接关闭: code=%d, reason=%s", e.code, e.reason)
+    except Exception as e:
+        logger.exception("推流异常: %s", e)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+        _current_ffmpeg_proc = None
+        _current_radio_key = None
+        _current_radio_stream_url = None
+        _push_target_url = None
+        _push_task = None
+        logger.info("电台已自动清理")
+
+
+@http_app.get("/radio/play/{key}")
+async def radio_play(key: str, target_url: str):
+    """GET /radio/play/{key}?target_url=...：开始播放电台并推送到 StackChan。
+    
+    - key: 电台标识
+    - target_url: StackChan 的 Opus 接收端点（如 http://192.168.x.x:8888/audio）
+    
+    同一时刻只允许一个电台播放，新电台会终止旧电台。
+    """
+    global _current_radio_key, _current_radio_stream_url, _push_task, _push_target_url
+
+    page_url = _RADIO_URLS.get(key)
+    if not page_url:
+        return JSONResponse(
+            content={"error": f"未知电台: {key}", "available": list(_RADIO_URLS.keys())},
+            status_code=404,
+        )
+
+    # 切换电台：终止旧的推流任务和 ffmpeg
+    if _push_task and not _push_task.done():
+        logger.info("终止旧推流任务")
+        _kill_current_ffmpeg()
+        _push_task.cancel()
+        try:
+            await _push_task
+        except asyncio.CancelledError:
+            pass
+
+    stream_url = await _extract_stream_url(page_url)
+    if not stream_url:
+        return JSONResponse(
+            content={"error": f"无法提取流地址: {page_url}"},
+            status_code=502,
+        )
+
+    _current_radio_key = key
+    _current_radio_stream_url = stream_url
+    _push_target_url = target_url
+    
+    # 启动后台推流任务
+    _push_task = asyncio.create_task(_push_opus_to_target(stream_url, target_url))
+    logger.info("/radio/play/%s -> push to %s", key, target_url)
+
+    return {
+        "status": "playing",
+        "key": key,
+        "target_url": target_url,
+        "source": stream_url,
+    }
+
+
+@http_app.get("/radio/stop")
+async def radio_stop():
+    """GET /radio/stop：停止当前电台。"""
+    global _current_radio_key, _current_radio_stream_url, _push_task, _push_target_url
+    
+    if _push_task and not _push_task.done():
+        _kill_current_ffmpeg()
+        _push_task.cancel()
+        try:
+            await _push_task
+        except asyncio.CancelledError:
+            pass
+    
+    _current_radio_key = None
+    _current_radio_stream_url = None
+    _push_task = None
+    _push_target_url = None
+    logger.info("/radio/stop")
+    return {"status": "stopped"}
+
+
+@http_app.get("/radio/status")
+async def radio_status():
+    """GET /radio/status：当前电台状态。"""
+    if _current_radio_key:
+        return {
+            "status": "playing",
+            "key": _current_radio_key,
+            "source": _current_radio_stream_url,
+            "target_url": _push_target_url,
+            "pushing": _push_task is not None and not _push_task.done(),
+        }
+    return {"status": "idle"}
+
+
 # ── 入口 ─────────────────────────────────────────────────────────────
 
 # 仅当直接运行 `python server.py` 时执行；被 import 时跳过。
 if __name__ == "__main__":
+    import threading
+    import uvicorn
+
     # 打印启动配置，方便排障时确认环境变量是否生效。
     logger.info("pi-xiaozhi-mcp server starting")
     logger.info("  PI_BIN=%s", PI_BIN)
     logger.info("  PI_WORKDIR=%s", PI_WORKDIR)
     logger.info("  PI_EXTRA_ARGS=%s", PI_EXTRA_ARGS)
     logger.info("  PI_SYNC_TIMEOUT=%ds", PI_SYNC_TIMEOUT)
+
+    # 在后台线程启动 uvicorn，服务 /pending 端点（端口 8787）
+    def run_http_server():
+        uvicorn.run(http_app, host="0.0.0.0", port=8787, log_level="info")
+
+    http_thread = threading.Thread(target=run_http_server, daemon=True)
+    http_thread.start()
+    logger.info("HTTP server started on port 8787")
+
     # 进入 MCP stdio 主循环，等待 mcp_bridge 通过 stdin 发 JSON-RPC。
     mcp.run()
