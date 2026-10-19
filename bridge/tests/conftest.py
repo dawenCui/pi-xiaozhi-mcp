@@ -29,8 +29,8 @@ def reset_server_state():
     """Reset server module-level state between tests."""
     import bridge.server as server
 
-    # Clear completed deque and reset runtime state
-    server._completed.clear()
+    # Clear results deque and reset runtime state
+    server._results.clear()
     server._pi_busy = False
     server._current_proc = None
     server._current_task = ""

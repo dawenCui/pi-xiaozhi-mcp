@@ -16,7 +16,7 @@ def reset_server_state():
     """Reset server module-level state between tests."""
     import bridge.server as server
 
-    server._completed.clear()
+    server._results.clear()
     server._pi_busy = False
     yield
     server._pi_busy = False

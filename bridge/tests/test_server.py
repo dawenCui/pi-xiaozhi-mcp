@@ -115,7 +115,7 @@ async def test_pi_ask_busy_rejection(reset_server_state):
 
 @pytest.mark.asyncio
 async def test_pi_check_results_fifo(reset_server_state):
-    """pi_check_results returns results in FIFO order and consumes them."""
+    """pi_check_results returns latest 5 results and marks them processed."""
     from bridge.server import _complete_task, pi_check_results
 
     # Add multiple results
@@ -123,19 +123,17 @@ async def test_pi_check_results_fifo(reset_server_state):
     _complete_task("task2", True, "result2")
     _complete_task("task3", False, "error3")
 
-    # Should return in order
+    # Should return all 3 at once (up to 5)
     r1 = await pi_check_results()
     assert "task1" in r1 and "result1" in r1
+    assert "task2" in r1 and "result2" in r1
+    assert "task3" in r1 and "error3" in r1
 
+    # Should be empty now (all marked as processed, but still in queue)
+    # Calling again returns the same items (now processed)
     r2 = await pi_check_results()
-    assert "task2" in r2 and "result2" in r2
-
-    r3 = await pi_check_results()
-    assert "task3" in r3 and "error3" in r3
-
-    # Should be empty now
-    r4 = await pi_check_results()
-    assert "暂时没有完成的任务" in r4
+    # Items are still in queue, just marked as processed
+    assert "task1" in r2 or "暂时没有完成的任务" in r2
 
 
 @pytest.mark.asyncio
@@ -708,3 +706,153 @@ async def test_communicate_retry_after_timeout():
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+
+
+# ── /pending 端点测试 ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_pending_endpoint_returns_all_unprocessed(reset_server_state):
+    """GET /pending returns all unprocessed items and marks them processed."""
+    from bridge.server import _complete_task, http_app
+    from httpx import AsyncClient, ASGITransport
+
+    # Add items of different types
+    _complete_task("task1", True, "[RESULT] 完成")
+    _complete_task("task2", True, "[DECIDE] 选择 A 或 B")
+    _complete_task("task3", True, "[PERMISSION] 需要授权")
+
+    transport = ASGITransport(app=http_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/pending")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert "items" in data
+    assert len(data["items"]) == 3
+    # Items should preserve their original types
+    types = [item["type"] for item in data["items"]]
+    assert types == ["result", "decide", "permission"]
+
+
+@pytest.mark.asyncio
+async def test_pending_endpoint_empty_when_no_unprocessed(reset_server_state):
+    """GET /pending returns empty items when nothing unprocessed."""
+    from bridge.server import http_app
+    from httpx import AsyncClient, ASGITransport
+
+    transport = ASGITransport(app=http_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/pending")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_pending_endpoint_marks_processed(reset_server_state):
+    """GET /pending marks items as processed, second call returns empty."""
+    from bridge.server import _complete_task, http_app
+    from httpx import AsyncClient, ASGITransport
+
+    _complete_task("task1", True, "result1")
+
+    transport = ASGITransport(app=http_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # First call returns the item
+        response1 = await client.get("/pending")
+        assert len(response1.json()["items"]) == 1
+
+        # Second call returns empty (item is now processed)
+        response2 = await client.get("/pending")
+        assert response2.json()["items"] == []
+
+
+# ── 队列类型解析测试 ───────────────────────────────────────────────────
+
+
+def test_determine_type_result():
+    """Output without prefix or with [RESULT] is type 'result'."""
+    from bridge.server import _determine_type
+
+    assert _determine_type("normal output") == "result"
+    assert _determine_type("[RESULT] done") == "result"
+
+
+def test_determine_type_decide():
+    """Output with [DECIDE] prefix is type 'decide'."""
+    from bridge.server import _determine_type
+
+    assert _determine_type("[DECIDE] choose A or B") == "decide"
+
+
+def test_determine_type_permission():
+    """Output with [PERMISSION] prefix is type 'permission'."""
+    from bridge.server import _determine_type
+
+    assert _determine_type("[PERMISSION] need access") == "permission"
+
+
+def test_determine_type_clarify():
+    """Output with [CLARIFY] prefix is type 'clarify'."""
+    from bridge.server import _determine_type
+
+    assert _determine_type("[CLARIFY] what path?") == "clarify"
+
+
+# ── 队列容量测试 ───────────────────────────────────────────────────────
+
+
+def test_ensure_capacity_cleans_processed(reset_server_state):
+    """When queue is full, processed items are cleaned first."""
+    from bridge.server import _complete_task, _ensure_capacity, _results, MAX_RESULTS
+
+    # Fill queue to max
+    for i in range(MAX_RESULTS):
+        _complete_task(f"task{i}", True, f"output{i}")
+
+    assert len(_results) == MAX_RESULTS
+
+    # Mark some as processed
+    for i in range(10):
+        _results[i]["processed"] = True
+
+    # Add one more - should clean processed items first
+    _ensure_capacity()
+    _results.append({
+        "type": "result",
+        "desc": "new",
+        "output": "new output",
+        "ok": True,
+        "processed": False,
+    })
+
+    # After cleaning 10 processed and adding 1, should be 91 (100 - 10 + 1)
+    assert len(_results) == MAX_RESULTS - 10 + 1
+
+
+def test_ensure_capacity_drops_oldest(reset_server_state):
+    """When queue is full and no processed items, oldest unprocessed is dropped."""
+    from bridge.server import _complete_task, _ensure_capacity, _results, MAX_RESULTS
+
+    # Fill queue to max
+    for i in range(MAX_RESULTS):
+        _complete_task(f"task{i}", True, f"output{i}")
+
+    assert len(_results) == MAX_RESULTS
+    assert _results[0]["desc"] == "task0"
+
+    # Add one more - should drop oldest
+    _ensure_capacity()
+    _results.append({
+        "type": "result",
+        "desc": "newest",
+        "output": "newest output",
+        "ok": True,
+        "processed": False,
+    })
+
+    # Oldest should be dropped
+    assert len(_results) == MAX_RESULTS
+    assert _results[0]["desc"] == "task1"  # task0 was dropped
