@@ -708,67 +708,6 @@ async def test_communicate_retry_after_timeout():
             await proc.wait()
 
 
-# ── /pending 端点测试 ──────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_pending_endpoint_returns_all_unprocessed(reset_server_state):
-    """GET /pending returns all unprocessed items and marks them processed."""
-    from bridge.server import _complete_task, http_app
-    from httpx import AsyncClient, ASGITransport
-
-    # Add items of different types
-    _complete_task("task1", True, "[RESULT] 完成")
-    _complete_task("task2", True, "[DECIDE] 选择 A 或 B")
-    _complete_task("task3", True, "[PERMISSION] 需要授权")
-
-    transport = ASGITransport(app=http_app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/pending")
-
-    assert response.status_code == 200
-    data = response.json()
-    assert "items" in data
-    assert len(data["items"]) == 3
-    # Items should preserve their original types
-    types = [item["type"] for item in data["items"]]
-    assert types == ["result", "decide", "permission"]
-
-
-@pytest.mark.asyncio
-async def test_pending_endpoint_empty_when_no_unprocessed(reset_server_state):
-    """GET /pending returns empty items when nothing unprocessed."""
-    from bridge.server import http_app
-    from httpx import AsyncClient, ASGITransport
-
-    transport = ASGITransport(app=http_app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/pending")
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["items"] == []
-
-
-@pytest.mark.asyncio
-async def test_pending_endpoint_marks_processed(reset_server_state):
-    """GET /pending marks items as processed, second call returns empty."""
-    from bridge.server import _complete_task, http_app
-    from httpx import AsyncClient, ASGITransport
-
-    _complete_task("task1", True, "result1")
-
-    transport = ASGITransport(app=http_app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # First call returns the item
-        response1 = await client.get("/pending")
-        assert len(response1.json()["items"]) == 1
-
-        # Second call returns empty (item is now processed)
-        response2 = await client.get("/pending")
-        assert response2.json()["items"] == []
-
-
 # ── 队列类型解析测试 ───────────────────────────────────────────────────
 
 

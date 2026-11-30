@@ -15,6 +15,7 @@
   PI_WORKDIR     — pi 工作目录（默认 ~）
   PI_EXTRA_ARGS  — pi 额外参数（如 --model deepseek/deepseek-v4-pro）
   PI_SYNC_TIMEOUT — 同步等待秒数（默认 4）
+  PI_NOTIFY_URL  — 后台任务完成推送到设备的 URL（默认空 = 关闭）
 """
 # 让所有类型注解（如 list[str]、X | None）都按"字符串"处理，不急着求值；
 # 这样可以在类/函数定义之前引用还未定义的名称，也能用新语法。
@@ -36,7 +37,10 @@ import sys
 # 从 mcp 库导入 MCPServer，用来注册 pi_* 这几个工具。
 from mcp.server.mcpserver import MCPServer
 
-# FastAPI：用于 /pending HTTP 端点，供 StackChan 设备轮询。
+# httpx：把后台任务完成通知推送到 StackChan 设备（POST /notify）。
+import httpx
+
+# FastAPI：用于电台推流等 HTTP 端点。
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -88,6 +92,19 @@ PI_SYNC_TIMEOUT = _env_int("PI_SYNC_TIMEOUT", 4, 1)
 # 同步超时转后台后，后台最多再等这么久；再超时就杀掉，防止孤儿进程长期占锁。
 ASYNC_TIMEOUT_SECS = 300
 
+# 任务完成推送通道：后台任务结束后 POST 到设备，由设备转交小智云出声。
+# 为空表示关闭（默认）；配成完整 URL（如 http://192.168.3.163:8888/notify）才启用。
+PI_NOTIFY_URL = os.environ.get("PI_NOTIFY_URL", "")
+
+NOTIFY_TIMEOUT_SECS = 5        # 单次推送的 HTTP 超时
+NOTIFY_MAX_BYTES = 512         # 设备侧 body 字节上限
+NOTIFY_RECLIP_BYTES = 400      # 收到 413 后二次截断的长度
+NOTIFY_MAX_ATTEMPTS = 5        # 409/网络错误的最大尝试次数
+NOTIFY_RETRY_DELAY_SECS = 20   # 重试间隔
+NOTIFY_DESC_CHARS = 40         # 文案里任务描述的最大字数
+NOTIFY_BODY_CHARS = 100        # 文案里输出正文的最大字数
+NOTIFY_FAIL_BODY_CHARS = 80    # 失败原因的最大字数
+
 # 输出截断阈值：避免 TTS 朗读过长内容。
 MAX_ASK_OUTPUT_CHARS = 500    # pi_ask 直接返回时的上限（超过就截断）
 ASK_OUTPUT_TRUNCATED = 400    # 超限后保留的字符数
@@ -130,9 +147,13 @@ _stop_requested_gen = 0
 # 保存后台任务引用，避免 create_task 返回的 task 被 GC 导致收尾丢失。
 _background_tasks: set[asyncio.Task] = set()
 
-# FIFO 结果队列：保存任务结果和通知，供 pi_check_results 和 /pending 消费。
-# 每个元素: {"type": str, "desc": str, "output": str, "ok": bool, "processed": bool}
+# FIFO 结果队列：保存任务结果和通知，供 pi_check_results 消费。
+# 每个元素: {"type": str, "desc": str, "output": str, "ok": bool, "processed": bool, "notified": bool}
 _results: collections.deque[dict] = collections.deque()
+
+# 推送队列与 worker：单设备单队列，FIFO 串行投递（首次入队时懒创建）。
+_notify_queue: asyncio.Queue | None = None
+_notify_worker_task: asyncio.Task | None = None
 MAX_RESULTS = 100  # 队列最大容量
 
 
@@ -179,8 +200,126 @@ def _ensure_capacity() -> None:
         _results.popleft()
 
 
+_RESULT_MARKERS = ("[RESULT]", "[DECIDE]", "[PERMISSION]", "[CLARIFY]")
+
+
+def _strip_marker(text: str) -> str:
+    """剥掉 output 开头的类型标记，只留正文（播报不需要标记）。"""
+    for marker in _RESULT_MARKERS:
+        if text.startswith(marker):
+            return text[len(marker):].lstrip()
+    return text
+
+
+def _clip_bytes(text: str, limit: int) -> str:
+    """按 UTF-8 字节数截断，且不切坏多字节字符。"""
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    return data[:limit].decode("utf-8", errors="ignore")
+
+
+def _build_notify_text(item: dict) -> str:
+    """构造推送文案。
+
+    这段文字会被设备当成「用户说的话」注入（SendUserText），再由小智云
+    LLM 用自己语气转述，所以要写成用户视角的委托，而不是系统通知。
+    """
+    desc = item["desc"][:NOTIFY_DESC_CHARS]
+    body = _strip_marker(item["output"] or "")
+    if item["type"] == "result":
+        if item["ok"]:
+            text = f"小智，Pai 的后台任务完成了。{desc}。结果：{body[:NOTIFY_BODY_CHARS]}"
+        else:
+            text = f"小智，Pai 的后台任务失败了。{desc}。原因：{body[:NOTIFY_FAIL_BODY_CHARS]}"
+    elif item["type"] == "decide":
+        text = f"小智，Pai 在等我做决定。{body[:NOTIFY_BODY_CHARS]}"
+    elif item["type"] == "permission":
+        text = f"小智，Pai 需要我授权。{body[:NOTIFY_BODY_CHARS]}"
+    else:  # clarify
+        text = f"小智，Pai 需要我补充信息。{body[:NOTIFY_BODY_CHARS]}"
+    return _clip_bytes(text, NOTIFY_MAX_BYTES)
+
+
+async def _deliver_notify(client, item: dict) -> bool:
+    """投递单条通知（含重试）。成功（200）返回 True 并标记 notified。"""
+    text = _build_notify_text(item)
+    reclipped = False
+    for attempt in range(1, NOTIFY_MAX_ATTEMPTS + 1):
+        try:
+            resp = await client.post(
+                PI_NOTIFY_URL,
+                content=text.encode("utf-8"),
+                headers={"Content-Type": "text/plain; charset=utf-8"},
+            )
+        except Exception as e:
+            logger.warning(
+                "notify 第 %d/%d 次失败: %s: %s",
+                attempt, NOTIFY_MAX_ATTEMPTS, type(e).__name__, e,
+            )
+        else:
+            if resp.status_code == 200:
+                item["notified"] = True
+                logger.info("notify 成功: %s", text[:40])
+                return True
+            if resp.status_code == 413 and not reclipped:
+                # 设备嫌长：按 400 字节重截断后立即重发，不占用等待。
+                text = _clip_bytes(text, NOTIFY_RECLIP_BYTES)
+                reclipped = True
+                continue
+            if resp.status_code == 409:
+                logger.info("notify 设备忙(409)，稍后重试 [%d/%d]", attempt, NOTIFY_MAX_ATTEMPTS)
+            else:
+                logger.warning("notify 放弃：HTTP %d: %s", resp.status_code, text[:40])
+                return False
+        if attempt < NOTIFY_MAX_ATTEMPTS:
+            await asyncio.sleep(NOTIFY_RETRY_DELAY_SECS)
+    logger.warning("notify 重试耗尽，放弃: %s", text[:40])
+    return False
+
+
+async def _notify_worker(queue: asyncio.Queue) -> None:
+    """常驻推送 worker：串行投递；收到 None 哨兵退出（测试用）。"""
+    async with httpx.AsyncClient(timeout=NOTIFY_TIMEOUT_SECS) as client:
+        while True:
+            item = await queue.get()
+            if item is None:
+                return
+            try:
+                await _deliver_notify(client, item)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("notify worker 异常")
+            finally:
+                queue.task_done()
+
+
+def _get_notify_queue() -> asyncio.Queue:
+    """取（或懒创建）推送队列；队列与 worker 分离，便于独立测试。"""
+    global _notify_queue
+    if _notify_queue is None:
+        _notify_queue = asyncio.Queue()
+    return _notify_queue
+
+
+def _ensure_notify_worker() -> None:
+    """懒创建推送 worker（首次入队时调用，确保在事件循环内）。"""
+    global _notify_worker_task
+    if _notify_worker_task is None or _notify_worker_task.done():
+        _notify_worker_task = asyncio.create_task(_notify_worker(_get_notify_queue()))
+
+
+def _enqueue_notify(item: dict) -> None:
+    """把完成结果放入推送队列（未配置 PI_NOTIFY_URL 时直接跳过）。"""
+    if not PI_NOTIFY_URL:
+        return
+    _get_notify_queue().put_nowait(item)
+    _ensure_notify_worker()
+
+
 def _complete_task(desc: str, ok: bool, output: str) -> None:
-    """把任务结果写入队列，供 pi_check_results 和 /pending 消费。
+    """把任务结果写入队列，供 pi_check_results 消费；有推送配置时同时推送。
 
     根据 output 前缀确定类型：result/decide/permission/clarify。
     """
@@ -189,16 +328,21 @@ def _complete_task(desc: str, ok: bool, output: str) -> None:
     # 确定类型
     result_type = _determine_type(output)
     # 写入队列
-    _results.append({
+    item = {
         "type": result_type,
         "desc": desc,
         "output": output,
         "ok": ok,
         "processed": False,
-    })
+        "notified": False,
+    }
+    _results.append(item)
     # 日志只截取前 40 个字符，避免超长描述刷屏。
     status = "OK" if ok else "FAIL"
     logger.info("task done [%s][%s]: %s", result_type, status, desc[:40])
+    # 用户 pi_stop 主动终止的任务不推送（用户自己停的，不打扰）。
+    if not (not ok and output == "任务已被用户终止"):
+        _enqueue_notify(item)
 
 
 def _reset_runtime_state(gen: int | None = None) -> None:
@@ -395,7 +539,9 @@ def _spawn_background_wait(
 @mcp.tool(description=(
     f"调用本地 Pi Agent 执行任务（统一入口）。\n"
     f"先同步等待 {PI_SYNC_TIMEOUT} 秒，出结果直接返回；超时自动转后台，"
-    "并提示用户稍后查询结果。\n\n"
+    "并提示用户稍后查询结果。\n"
+    "如果用户的话是在回答 Pi 之前提出的问题（[DECIDE]/[PERMISSION]/[CLARIFY]），"
+    "请把原任务、问题原文和用户回答合并成一个完整 task 传入——Pi 不记得上次对话。\n\n"
     "Args:\n"
     "    task: 给 Pi 的中文指令，越具体越好。例如：\n"
     '        "帮我查一下今天的天气"\n'
@@ -454,6 +600,9 @@ async def pi_check_results() -> str:
     """检查 Pi 后台任务是否完成，取最近 5 条结果，标记为已处理。
 
     从队列尾部取最近 5 条，标记 processed=True，返回内容。
+    若返回内容包含 [DECIDE]/[PERMISSION]/[CLARIFY]，说明 Pi 在等用户输入：
+    把问题完整转述给用户并等待回答；用户回答后调用 pi_ask，把原任务、
+    问题原文和用户回答一起传入。
     """
     if not _results:
         return "暂时没有完成的任务"
@@ -555,40 +704,10 @@ async def pi_stop() -> str:
     return f"已终止「{desc}」，Pai 现在空闲"
 
 
-# ── HTTP Server（/pending 端点）────────────────────────────────────────
+# ── HTTP Server（电台推流端点）────────────────────────────────────────
 
-# FastAPI 实例，供 StackChan 设备轮询待推送通知。
+# FastAPI 实例，承载 /radio/* 端点。
 http_app = FastAPI()
-
-
-@http_app.get("/pending")
-async def pending() -> JSONResponse:
-    """GET /pending：返回所有未处理的通知，标记为已处理。
-
-    符合 PENDING_API.md 契约：读即清，至多送达一次。
-    返回格式：{"items": [{"type": "<实际类型>", "message": "..."}]}
-    type 取自 _results 中的原始类型：result / decide / permission / clarify
-    """
-    # 找所有未处理的条目（所有 type）
-    unprocessed = [item for item in _results if not item["processed"]]
-
-    # 标记为已处理
-    for item in unprocessed:
-        item["processed"] = True
-
-    # 构造返回格式：保留原始 type
-    items = [
-        {"type": item["type"], "message": item["output"]}
-        for item in unprocessed
-    ]
-
-    # 打印返回的数据到日志
-    if items:
-        logger.info("/pending 返回 %d 条数据: %s", len(items), items)
-    else:
-        logger.info("/pending 返回空列表")
-
-    return JSONResponse(content={"items": items})
 
 
 # ── 电台流媒体（推模式）────────────────────────────────────────────────
@@ -1024,8 +1143,9 @@ if __name__ == "__main__":
     logger.info("  PI_WORKDIR=%s", PI_WORKDIR)
     logger.info("  PI_EXTRA_ARGS=%s", PI_EXTRA_ARGS)
     logger.info("  PI_SYNC_TIMEOUT=%ds", PI_SYNC_TIMEOUT)
+    logger.info("  PI_NOTIFY_URL=%s", PI_NOTIFY_URL or "(disabled)")
 
-    # 在后台线程启动 uvicorn，服务 /pending 端点（端口 8787）
+    # 在后台线程启动 uvicorn，服务 HTTP 端点（端口 8787）
     def run_http_server():
         uvicorn.run(http_app, host="0.0.0.0", port=8787, log_level="info")
 

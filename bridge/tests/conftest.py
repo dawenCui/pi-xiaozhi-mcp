@@ -37,4 +37,10 @@ def reset_server_state():
     server._generation = 0
     server._stop_requested_gen = 0
     server._background_tasks.clear()
+    # 推送通道状态：取消遗留 worker，清空队列引用
+    worker = getattr(server, "_notify_worker_task", None)
+    if worker is not None:
+        worker.cancel()
+    server._notify_worker_task = None
+    server._notify_queue = None
     yield
