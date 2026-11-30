@@ -43,4 +43,14 @@ def reset_server_state():
         worker.cancel()
     server._notify_worker_task = None
     server._notify_queue = None
+    # 送达确认计数（云端每次调 pi_check_results 递增）
+    server._results_check_seq = 0
+    # 电台推流状态（通知送达后会主动停推流）
+    push = getattr(server, "_push_task", None)
+    if push is not None:
+        push.cancel()
+    server._push_task = None
+    server._current_radio_key = None
+    server._current_radio_stream_url = None
+    server._push_target_url = None
     yield

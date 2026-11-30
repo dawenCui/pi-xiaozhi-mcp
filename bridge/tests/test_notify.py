@@ -49,68 +49,44 @@ def _item(type_="result", desc="分析股价", output="[RESULT] 涨了 1%", ok=T
     }
 
 
+def _auto_confirm(monkeypatch, server):
+    """把送达确认直接置为 True：这些用例只关心 HTTP 重试预算。"""
+
+    async def _confirmed(after_seq, timeout):
+        return True
+
+    monkeypatch.setattr(server, "_wait_for_results_check", _confirmed)
+
+
 # ── P1: 文案构造 ─────────────────────────────────────────────────────
 
 
-def test_build_notify_text_result_ok():
-    """result/ok 文案：用户视角委托 + 剥掉 [RESULT] 标记。"""
+def test_build_notify_text_short_triggers():
+    """各类型只发短触发语。
+
+    云端 detect 通道把文本当唤醒词校验：31 字节的短句能通过，
+    103 字节的长文被拒（"Detect is only for wake words"）。正文由云端
+    调 pi_check_results 取回后自己播报，因此这里不能夹带结果内容。
+    """
+    import bridge.server as server
     from bridge.server import _build_notify_text
 
-    text = _build_notify_text(_item())
+    cases = [
+        (_item(), "小智，Pai 的后台任务完成了"),
+        (_item(ok=False), "小智，Pai 的后台任务失败了"),
+        (_item(type_="decide"), "小智，Pai 在等我做决定"),
+        (_item(type_="permission"), "小智，Pai 需要我授权"),
+        (_item(type_="clarify"), "小智，Pai 需要我补充信息"),
+    ]
+    for item, expected in cases:
+        text = _build_notify_text(item)
+        assert text == expected
+        assert len(text.encode("utf-8")) <= server.NOTIFY_TRIGGER_MAX_BYTES
 
-    assert text.startswith("小智，Pai 的后台任务完成了")
-    assert "分析股价" in text
-    assert "涨了 1%" in text
-    assert "[RESULT]" not in text
-
-
-def test_build_notify_text_result_fail():
-    """失败结果的文案给出原因。"""
-    from bridge.server import _build_notify_text
-
-    text = _build_notify_text(
-        _item(output="pi 退出码 1: boom", ok=False)
-    )
-
-    assert "失败了" in text
-    assert "boom" in text
-
-
-def test_build_notify_text_decide():
-    """decide 文案是一条等待决定的提醒，不含标记。"""
-    from bridge.server import _build_notify_text
-
-    text = _build_notify_text(
-        _item(type_="decide", output="[DECIDE] 选 SQLite 还是 PostgreSQL？")
-    )
-
-    assert "在等我做决定" in text
-    assert "SQLite 还是 PostgreSQL" in text
-    assert "[DECIDE]" not in text
-
-
-def test_build_notify_text_permission_and_clarify():
-    """permission / clarify 各有对应措辞。"""
-    from bridge.server import _build_notify_text
-
-    perm = _build_notify_text(_item(type_="permission", output="[PERMISSION] 需要删文件授权"))
-    clar = _build_notify_text(_item(type_="clarify", output="[CLARIFY] 请问定几点？"))
-
-    assert "需要我授权" in perm
-    assert "需要我补充信息" in clar
-    assert "[PERMISSION]" not in perm
-    assert "[CLARIFY]" not in clar
-
-
-def test_build_notify_text_clips_to_512_bytes():
-    """超长输出必须截到 512 字节以内（设备侧 body 上限）。"""
-    from bridge.server import _build_notify_text
-
-    text = _build_notify_text(_item(output="[RESULT] " + "长" * 1000))
-
-    assert len(text.encode("utf-8")) <= 512
-    # 截断不能把多字节字符切成乱码（decode 应成功且以合法字符结尾）
-    assert text.encode("utf-8").decode("utf-8") == text
+    # 触发语不得夹带任务描述/正文，避免超长被云端拒绝
+    text = _build_notify_text(_item(desc="任务" * 40, output="[RESULT] " + "长" * 1000))
+    assert "任务任务" not in text
+    assert "长" not in text
 
 
 # ── P2: 投递与重试 ───────────────────────────────────────────────────
@@ -123,6 +99,7 @@ async def test_deliver_retries_on_409_then_succeeds(monkeypatch, reset_server_st
 
     monkeypatch.setattr(server, "PI_NOTIFY_URL", "http://device:8888/notify")
     monkeypatch.setattr(server, "NOTIFY_RETRY_DELAY_SECS", 0)
+    _auto_confirm(monkeypatch, server)
 
     item = _item()
     client = FakeClient([FakeResponse(409), FakeResponse(409), FakeResponse(200)])
@@ -137,25 +114,21 @@ async def test_deliver_retries_on_409_then_succeeds(monkeypatch, reset_server_st
 
 
 @pytest.mark.asyncio
-async def test_deliver_reclips_on_413(monkeypatch, reset_server_state):
-    """413 时按 400 字节重截断后重发，第二次成功。"""
+async def test_deliver_drops_on_413(monkeypatch, reset_server_state):
+    """413（body 超设备上限）不重试：短触发语不可能超限，视为协议异常。"""
     import bridge.server as server
 
     monkeypatch.setattr(server, "PI_NOTIFY_URL", "http://device:8888/notify")
     monkeypatch.setattr(server, "NOTIFY_RETRY_DELAY_SECS", 0)
+    _auto_confirm(monkeypatch, server)
 
-    # desc 40 字 + 正文 100 字，拼出的文案 > 400 字节，才能验证二次截断
-    item = _item(desc="任" * 40, output="[RESULT] " + "长" * 1000)
-    client = FakeClient([FakeResponse(413), FakeResponse(200)])
+    item = _item()
+    client = FakeClient([FakeResponse(413)])
 
     ok = await server._deliver_notify(client, item)
 
-    assert ok is True
-    assert len(client.requests) == 2
-    first, second = client.requests[0]["content"], client.requests[1]["content"]
-    assert len(first) <= 512
-    assert len(second) <= 400
-    assert len(second) < len(first)
+    assert ok is False
+    assert len(client.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -200,6 +173,7 @@ async def test_deliver_409_budget_beyond_network_budget(monkeypatch, reset_serve
 
     monkeypatch.setattr(server, "PI_NOTIFY_URL", "http://device:8888/notify")
     monkeypatch.setattr(server, "NOTIFY_RETRY_DELAY_SECS", 0)
+    _auto_confirm(monkeypatch, server)
 
     item = _item()
     # 6 次 409 已超过 NOTIFY_MAX_ATTEMPTS(5)：共用预算时会在第 5 次后放弃
@@ -231,6 +205,112 @@ async def test_deliver_409_gives_up_after_busy_budget(monkeypatch, reset_server_
     assert len(client.requests) == 3
 
 
+# ── 送达确认：云端调用 pi_check_results 才算真送达 ───────────────────
+
+
+@pytest.mark.asyncio
+async def test_deliver_confirms_via_pi_check_results(monkeypatch, reset_server_state):
+    """200 后云端调用 pi_check_results（序号前进）才算送达，只发一次。"""
+    import bridge.server as server
+
+    monkeypatch.setattr(server, "PI_NOTIFY_URL", "http://device:8888/notify")
+    monkeypatch.setattr(server, "NOTIFY_CONFIRM_TIMEOUT_SECS", 1.0)
+    server._results_check_seq = 0
+
+    async def bump():
+        await asyncio.sleep(0.05)
+        server._results_check_seq += 1
+
+    task = asyncio.create_task(bump())
+    item = _item()
+    client = FakeClient([FakeResponse(200)])
+
+    ok = await server._deliver_notify(client, item)
+    await task
+
+    assert ok is True
+    assert item["notified"] is True
+    assert len(client.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_deliver_resends_trigger_when_unconfirmed(monkeypatch, reset_server_state):
+    """设备收了（200）但云端没触发工具调用：重发触发语，确认后成功。"""
+    import bridge.server as server
+
+    monkeypatch.setattr(server, "PI_NOTIFY_URL", "http://device:8888/notify")
+    monkeypatch.setattr(server, "NOTIFY_CONFIRM_TIMEOUT_SECS", 0.1)
+    server._results_check_seq = 0
+
+    async def bump_later():
+        await asyncio.sleep(0.25)  # 第二轮触发之后才确认
+        server._results_check_seq += 1
+
+    task = asyncio.create_task(bump_later())
+    item = _item()
+    client = FakeClient([FakeResponse(200), FakeResponse(200)])
+
+    ok = await server._deliver_notify(client, item)
+    await task
+
+    assert ok is True
+    assert item["notified"] is True
+    assert len(client.requests) == server.NOTIFY_CONFIRM_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_deliver_gives_up_without_confirmation(monkeypatch, reset_server_state):
+    """重发次数用尽仍未确认：notified 保持 False，结果可事后查询。"""
+    import bridge.server as server
+
+    monkeypatch.setattr(server, "PI_NOTIFY_URL", "http://device:8888/notify")
+    monkeypatch.setattr(server, "NOTIFY_CONFIRM_TIMEOUT_SECS", 0.02)
+    server._results_check_seq = 0
+
+    item = _item()
+    client = FakeClient([FakeResponse(200)] * server.NOTIFY_CONFIRM_ATTEMPTS)
+
+    ok = await server._deliver_notify(client, item)
+
+    assert ok is False
+    assert item["notified"] is False
+    assert len(client.requests) == server.NOTIFY_CONFIRM_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_deliver_stops_radio_when_accepted(monkeypatch, reset_server_state):
+    """设备 200 接收后停掉电台推流：否则推流任务 2 秒后自动重连，
+    把刚被通知打断的电台重新抢回来，盖掉云端播报。"""
+    import bridge.server as server
+
+    monkeypatch.setattr(server, "PI_NOTIFY_URL", "http://device:8888/notify")
+    monkeypatch.setattr(server, "NOTIFY_RETRY_DELAY_SECS", 0)
+    _auto_confirm(monkeypatch, server)
+
+    async def fake_push():
+        await asyncio.sleep(3600)
+
+    killed = []
+    monkeypatch.setattr(server, "_kill_current_ffmpeg", lambda: killed.append(True))
+
+    task = asyncio.create_task(fake_push())
+    server._push_task = task
+    server._current_radio_key = "cgtn"
+    server._current_radio_stream_url = "http://example/stream"
+    server._push_target_url = "http://device:8888/audio"
+
+    item = _item()
+    client = FakeClient([FakeResponse(200)])
+
+    ok = await server._deliver_notify(client, item)
+
+    assert ok is True
+    assert killed
+    assert server._push_task is None
+    assert server._current_radio_key is None
+    assert server._push_target_url is None
+
+
 # ── worker 生命周期 ──────────────────────────────────────────────────
 
 
@@ -241,6 +321,7 @@ async def test_notify_worker_delivers_and_exits_on_sentinel(monkeypatch, reset_s
 
     monkeypatch.setattr(server, "PI_NOTIFY_URL", "http://device:8888/notify")
     monkeypatch.setattr(server, "NOTIFY_RETRY_DELAY_SECS", 0)
+    _auto_confirm(monkeypatch, server)
 
     fake = FakeClient([FakeResponse(200)])
     monkeypatch.setattr(

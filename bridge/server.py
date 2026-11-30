@@ -97,14 +97,12 @@ ASYNC_TIMEOUT_SECS = 300
 PI_NOTIFY_URL = os.environ.get("PI_NOTIFY_URL", "")
 
 NOTIFY_TIMEOUT_SECS = 5        # 单次推送的 HTTP 超时
-NOTIFY_MAX_BYTES = 512         # 设备侧 body 字节上限
-NOTIFY_RECLIP_BYTES = 400      # 收到 413 后二次截断的长度
+NOTIFY_TRIGGER_MAX_BYTES = 40  # 触发语字节上限：云端 detect 通道只接受短唤醒语（103 字节即被拒）
 NOTIFY_MAX_ATTEMPTS = 5        # 网络错误的最大尝试次数
 NOTIFY_BUSY_MAX_ATTEMPTS = 30  # 409 单独预算：20s × 30 ≈ 10 分钟（覆盖电台播放）
 NOTIFY_RETRY_DELAY_SECS = 20   # 重试间隔
-NOTIFY_DESC_CHARS = 40         # 文案里任务描述的最大字数
-NOTIFY_BODY_CHARS = 100        # 文案里输出正文的最大字数
-NOTIFY_FAIL_BODY_CHARS = 80    # 失败原因的最大字数
+NOTIFY_CONFIRM_TIMEOUT_SECS = 90  # 等云端调 pi_check_results 的确认窗口（实测云端延迟可达 66s）
+NOTIFY_CONFIRM_ATTEMPTS = 2    # 触发语最多发送次数：未确认就重发一次
 
 # 输出截断阈值：避免 TTS 朗读过长内容。
 MAX_ASK_OUTPUT_CHARS = 500    # pi_ask 直接返回时的上限（超过就截断）
@@ -201,17 +199,6 @@ def _ensure_capacity() -> None:
         _results.popleft()
 
 
-_RESULT_MARKERS = ("[RESULT]", "[DECIDE]", "[PERMISSION]", "[CLARIFY]")
-
-
-def _strip_marker(text: str) -> str:
-    """剥掉 output 开头的类型标记，只留正文（播报不需要标记）。"""
-    for marker in _RESULT_MARKERS:
-        if text.startswith(marker):
-            return text[len(marker):].lstrip()
-    return text
-
-
 def _clip_bytes(text: str, limit: int) -> str:
     """按 UTF-8 字节数截断，且不切坏多字节字符。"""
     data = text.encode("utf-8")
@@ -220,39 +207,54 @@ def _clip_bytes(text: str, limit: int) -> str:
     return data[:limit].decode("utf-8", errors="ignore")
 
 
-def _build_notify_text(item: dict) -> str:
-    """构造推送文案。
+# 云端每调用一次 pi_check_results 递增；通知投递靠它确认真的被处理。
+_results_check_seq = 0
 
-    这段文字会被设备当成「用户说的话」注入（SendUserText），再由小智云
-    LLM 用自己语气转述，所以要写成用户视角的委托，而不是系统通知。
+
+def _build_notify_text(item: dict) -> str:
+    """构造推送触发语（≤ 40 字节）。
+
+    云端 detect 通道把文本当唤醒词校验：短句能通过，长文被拒（实测
+    103 字节即报 "Detect is only for wake words"）。所以只发一句短触发语，
+    正文由小智调 pi_check_results 取回后用自己语气播报。
     """
-    desc = item["desc"][:NOTIFY_DESC_CHARS]
-    body = _strip_marker(item["output"] or "")
     if item["type"] == "result":
-        if item["ok"]:
-            text = f"小智，Pai 的后台任务完成了。{desc}。结果：{body[:NOTIFY_BODY_CHARS]}"
-        else:
-            text = f"小智，Pai 的后台任务失败了。{desc}。原因：{body[:NOTIFY_FAIL_BODY_CHARS]}"
+        text = "小智，Pai 的后台任务完成了" if item["ok"] else "小智，Pai 的后台任务失败了"
     elif item["type"] == "decide":
-        text = f"小智，Pai 在等我做决定。{body[:NOTIFY_BODY_CHARS]}"
+        text = "小智，Pai 在等我做决定"
     elif item["type"] == "permission":
-        text = f"小智，Pai 需要我授权。{body[:NOTIFY_BODY_CHARS]}"
+        text = "小智，Pai 需要我授权"
     else:  # clarify
-        text = f"小智，Pai 需要我补充信息。{body[:NOTIFY_BODY_CHARS]}"
-    return _clip_bytes(text, NOTIFY_MAX_BYTES)
+        text = "小智，Pai 需要我补充信息"
+    return _clip_bytes(text, NOTIFY_TRIGGER_MAX_BYTES)
+
+
+async def _wait_for_results_check(after_seq: int, timeout: float) -> bool:
+    """等云端调用 pi_check_results（序号比投递前前进）来确认通知已处理。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if _results_check_seq > after_seq:
+            return True
+        await asyncio.sleep(0.2)
+    return _results_check_seq > after_seq
 
 
 async def _deliver_notify(client, item: dict) -> bool:
-    """投递单条通知（含重试）。成功（200）返回 True 并标记 notified。
+    """投递单条通知：短触发语 + 送达确认 + 重试预算。
 
-    两条独立预算：网络错误 5 次；设备忙(409) 30 次 ≈ 10 分钟，给电台
-    等长时间占用留窗口，用尽后放弃（结果仍可通过 pi_check_results 查询）。
+    200 只说明设备已接收（InjectNotification 成功）；还要等云端因这条
+    触发语调用 pi_check_results 才算真送达，未确认就重发触发语，最多
+    NOTIFY_CONFIRM_ATTEMPTS 次。409（Speaking 中）与网络错误各有独立预算。
     """
     text = _build_notify_text(item)
-    reclipped = False
     errors = 0
     busy = 0
-    while errors < NOTIFY_MAX_ATTEMPTS and busy < NOTIFY_BUSY_MAX_ATTEMPTS:
+    rounds = 0
+    while (rounds < NOTIFY_CONFIRM_ATTEMPTS
+           and errors < NOTIFY_MAX_ATTEMPTS
+           and busy < NOTIFY_BUSY_MAX_ATTEMPTS):
+        baseline = _results_check_seq
         try:
             resp = await client.post(
                 PI_NOTIFY_URL,
@@ -267,14 +269,19 @@ async def _deliver_notify(client, item: dict) -> bool:
             )
         else:
             if resp.status_code == 200:
-                item["notified"] = True
-                logger.info("notify 成功: %s", text[:40])
-                return True
-            if resp.status_code == 413 and not reclipped:
-                # 设备嫌长：按 400 字节重截断后立即重发，不占用等待。
-                text = _clip_bytes(text, NOTIFY_RECLIP_BYTES)
-                reclipped = True
-                continue
+                rounds += 1
+                # 设备已接收并打断电台；立即停推流，防止自动重连抢回设备
+                await _stop_radio_push_after_notify()
+                if await _wait_for_results_check(baseline, NOTIFY_CONFIRM_TIMEOUT_SECS):
+                    item["notified"] = True
+                    logger.info("notify 送达确认 [%d/%d]: %s",
+                                rounds, NOTIFY_CONFIRM_ATTEMPTS, text[:40])
+                    return True
+                logger.warning(
+                    "notify 未确认（云端未调 pi_check_results），重发触发语 [%d/%d]",
+                    rounds, NOTIFY_CONFIRM_ATTEMPTS,
+                )
+                continue  # 立即重发，不占等待
             if resp.status_code == 409:
                 busy += 1
                 logger.info("notify 设备忙(409)，稍后重试 [%d/%d]", busy, NOTIFY_BUSY_MAX_ATTEMPTS)
@@ -284,7 +291,8 @@ async def _deliver_notify(client, item: dict) -> bool:
         if errors < NOTIFY_MAX_ATTEMPTS and busy < NOTIFY_BUSY_MAX_ATTEMPTS:
             await asyncio.sleep(NOTIFY_RETRY_DELAY_SECS)
     logger.warning(
-        "notify 放弃（网络错误 %d/%d，设备忙 %d/%d）: %s",
+        "notify 放弃（未确认 %d/%d，网络错误 %d/%d，设备忙 %d/%d）: %s",
+        rounds, NOTIFY_CONFIRM_ATTEMPTS,
         errors, NOTIFY_MAX_ATTEMPTS, busy, NOTIFY_BUSY_MAX_ATTEMPTS, text[:40],
     )
     return False
@@ -616,6 +624,8 @@ async def pi_check_results() -> str:
     把问题完整转述给用户并等待回答；用户回答后调用 pi_ask，把原任务、
     问题原文和用户回答一起传入。
     """
+    global _results_check_seq
+    _results_check_seq += 1
     if not _results:
         return "暂时没有完成的任务"
 
@@ -1126,6 +1136,29 @@ async def radio_stop():
     _push_target_url = None
     logger.info("/radio/stop")
     return {"status": "stopped"}
+
+
+async def _stop_radio_push_after_notify() -> None:
+    """设备接收通知后主动停掉电台推流。
+
+    推流任务断线后 2 秒会自动重连，不停的话被打断的电台会重新抢回设备、
+    盖掉云端播报。
+    """
+    global _current_radio_key, _current_radio_stream_url, _push_task, _push_target_url
+
+    if _push_task is not None and not _push_task.done():
+        _kill_current_ffmpeg()
+        _push_task.cancel()
+        try:
+            await _push_task
+        except asyncio.CancelledError:
+            pass
+    if _push_task is not None or _current_radio_key is not None:
+        logger.info("notify 送达后停止电台推流")
+    _current_radio_key = None
+    _current_radio_stream_url = None
+    _push_task = None
+    _push_target_url = None
 
 
 @http_app.get("/radio/status")
