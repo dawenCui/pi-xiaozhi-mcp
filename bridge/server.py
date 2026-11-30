@@ -99,7 +99,8 @@ PI_NOTIFY_URL = os.environ.get("PI_NOTIFY_URL", "")
 NOTIFY_TIMEOUT_SECS = 5        # 单次推送的 HTTP 超时
 NOTIFY_MAX_BYTES = 512         # 设备侧 body 字节上限
 NOTIFY_RECLIP_BYTES = 400      # 收到 413 后二次截断的长度
-NOTIFY_MAX_ATTEMPTS = 5        # 409/网络错误的最大尝试次数
+NOTIFY_MAX_ATTEMPTS = 5        # 网络错误的最大尝试次数
+NOTIFY_BUSY_MAX_ATTEMPTS = 30  # 409 单独预算：20s × 30 ≈ 10 分钟（覆盖电台播放）
 NOTIFY_RETRY_DELAY_SECS = 20   # 重试间隔
 NOTIFY_DESC_CHARS = 40         # 文案里任务描述的最大字数
 NOTIFY_BODY_CHARS = 100        # 文案里输出正文的最大字数
@@ -242,10 +243,16 @@ def _build_notify_text(item: dict) -> str:
 
 
 async def _deliver_notify(client, item: dict) -> bool:
-    """投递单条通知（含重试）。成功（200）返回 True 并标记 notified。"""
+    """投递单条通知（含重试）。成功（200）返回 True 并标记 notified。
+
+    两条独立预算：网络错误 5 次；设备忙(409) 30 次 ≈ 10 分钟，给电台
+    等长时间占用留窗口，用尽后放弃（结果仍可通过 pi_check_results 查询）。
+    """
     text = _build_notify_text(item)
     reclipped = False
-    for attempt in range(1, NOTIFY_MAX_ATTEMPTS + 1):
+    errors = 0
+    busy = 0
+    while errors < NOTIFY_MAX_ATTEMPTS and busy < NOTIFY_BUSY_MAX_ATTEMPTS:
         try:
             resp = await client.post(
                 PI_NOTIFY_URL,
@@ -253,9 +260,10 @@ async def _deliver_notify(client, item: dict) -> bool:
                 headers={"Content-Type": "text/plain; charset=utf-8"},
             )
         except Exception as e:
+            errors += 1
             logger.warning(
                 "notify 第 %d/%d 次失败: %s: %s",
-                attempt, NOTIFY_MAX_ATTEMPTS, type(e).__name__, e,
+                errors, NOTIFY_MAX_ATTEMPTS, type(e).__name__, e,
             )
         else:
             if resp.status_code == 200:
@@ -268,13 +276,17 @@ async def _deliver_notify(client, item: dict) -> bool:
                 reclipped = True
                 continue
             if resp.status_code == 409:
-                logger.info("notify 设备忙(409)，稍后重试 [%d/%d]", attempt, NOTIFY_MAX_ATTEMPTS)
+                busy += 1
+                logger.info("notify 设备忙(409)，稍后重试 [%d/%d]", busy, NOTIFY_BUSY_MAX_ATTEMPTS)
             else:
                 logger.warning("notify 放弃：HTTP %d: %s", resp.status_code, text[:40])
                 return False
-        if attempt < NOTIFY_MAX_ATTEMPTS:
+        if errors < NOTIFY_MAX_ATTEMPTS and busy < NOTIFY_BUSY_MAX_ATTEMPTS:
             await asyncio.sleep(NOTIFY_RETRY_DELAY_SECS)
-    logger.warning("notify 重试耗尽，放弃: %s", text[:40])
+    logger.warning(
+        "notify 放弃（网络错误 %d/%d，设备忙 %d/%d）: %s",
+        errors, NOTIFY_MAX_ATTEMPTS, busy, NOTIFY_BUSY_MAX_ATTEMPTS, text[:40],
+    )
     return False
 
 

@@ -193,6 +193,44 @@ async def test_deliver_drops_on_400(monkeypatch, reset_server_state):
     assert len(client.requests) == 1
 
 
+@pytest.mark.asyncio
+async def test_deliver_409_budget_beyond_network_budget(monkeypatch, reset_server_state):
+    """409 有独立长预算：超过网络错误次数后仍继续等待设备空闲（电台场景）。"""
+    import bridge.server as server
+
+    monkeypatch.setattr(server, "PI_NOTIFY_URL", "http://device:8888/notify")
+    monkeypatch.setattr(server, "NOTIFY_RETRY_DELAY_SECS", 0)
+
+    item = _item()
+    # 6 次 409 已超过 NOTIFY_MAX_ATTEMPTS(5)：共用预算时会在第 5 次后放弃
+    client = FakeClient([FakeResponse(409)] * 6 + [FakeResponse(200)])
+
+    ok = await server._deliver_notify(client, item)
+
+    assert ok is True
+    assert item["notified"] is True
+    assert len(client.requests) == 7
+
+
+@pytest.mark.asyncio
+async def test_deliver_409_gives_up_after_busy_budget(monkeypatch, reset_server_state):
+    """设备持续忙到预算用尽后放弃，不无限重试。"""
+    import bridge.server as server
+
+    monkeypatch.setattr(server, "PI_NOTIFY_URL", "http://device:8888/notify")
+    monkeypatch.setattr(server, "NOTIFY_RETRY_DELAY_SECS", 0)
+    monkeypatch.setattr(server, "NOTIFY_BUSY_MAX_ATTEMPTS", 3)
+
+    item = _item()
+    client = FakeClient([FakeResponse(409)] * 10)
+
+    ok = await server._deliver_notify(client, item)
+
+    assert ok is False
+    assert item["notified"] is False
+    assert len(client.requests) == 3
+
+
 # ── worker 生命周期 ──────────────────────────────────────────────────
 
 
