@@ -597,7 +597,7 @@ async def pending() -> JSONResponse:
 _RADIO_URLS = {
     "cgtn": "https://worldradiomap.com/cn/play/cgtn_english",
     "cgtn_english": "https://worldradiomap.com/cn/play/cgtn_english",
-    "cgtn_radio": "https://worldradiomap.com/cn/play/cgtn_radio",
+    "cgtn_radio": "https://sk.cri.cn/am846.m3u8",  # 直连流（worldradiomap 页面已 404）
     "hitfm": "https://worldradiomap.com/cn/play/hitfm",
     "documentary": "https://worldradiomap.com/cn/play/cgtn_documentary",
     "love": "https://worldradiomap.com/cn/play/sh_smg-love1037",
@@ -610,6 +610,18 @@ _current_radio_stream_url: str | None = None
 _current_ffmpeg_proc: asyncio.subprocess.Process | None = None
 _push_task: asyncio.Task | None = None  # 推流后台任务
 _push_target_url: str | None = None  # StackChan 接收端 URL
+
+
+def _is_direct_stream(url: str) -> bool:
+    """判断是否为可直接播放的流地址（而非需要解析的网页）。"""
+    return url.split("?")[0].endswith((".m3u8", ".mp3", ".aac"))
+
+
+async def _resolve_stream_url(source: str) -> str | None:
+    """解析电台源：直连流直接返回，网页则提取真实流地址。"""
+    if _is_direct_stream(source):
+        return source
+    return await _extract_stream_url(source)
 
 
 async def _extract_stream_url(page_url: str) -> str | None:
@@ -803,7 +815,7 @@ async def _push_opus_to_target(stream_url: str, target_url: str):
                 # 重新提取流地址（旧的可能已失效）
                 page_url = _RADIO_URLS.get(_current_radio_key)
                 if page_url:
-                    new_url = await _extract_stream_url(page_url)
+                    new_url = await _resolve_stream_url(page_url)
                     if new_url:
                         current_stream_url = new_url
                         logger.info("重连 #%d：新流地址 %s", reconnect_count, current_stream_url)
@@ -941,7 +953,7 @@ async def radio_play(key: str, target_url: str):
         except asyncio.CancelledError:
             pass
 
-    stream_url = await _extract_stream_url(page_url)
+    stream_url = await _resolve_stream_url(page_url)
     if not stream_url:
         return JSONResponse(
             content={"error": f"无法提取流地址: {page_url}"},
