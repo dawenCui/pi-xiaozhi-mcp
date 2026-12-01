@@ -104,6 +104,12 @@ NOTIFY_RETRY_DELAY_SECS = 20   # 重试间隔
 NOTIFY_CONFIRM_TIMEOUT_SECS = 90  # 等云端调 pi_check_results 的确认窗口（实测云端延迟可达 66s）
 NOTIFY_CONFIRM_ATTEMPTS = 2    # 触发语最多发送次数：未确认就重发一次
 
+# 静默提示：任务完成点亮设备铃铛+琥珀灯。填设备基础 URL
+# （如 http://192.168.3.163:8888），代码自行拼 /alert 与 /alert/clear；空=关闭。
+PI_ALERT_URL = os.environ.get("PI_ALERT_URL", "")
+ALERT_TIMEOUT_SECS = 3   # 单次请求超时
+ALERT_ATTEMPTS = 2       # 网络错误最多尝试次数（尽力而为，不做长重试）
+
 # 输出截断阈值：避免 TTS 朗读过长内容。
 MAX_ASK_OUTPUT_CHARS = 500    # pi_ask 直接返回时的上限（超过就截断）
 ASK_OUTPUT_TRUNCATED = 400    # 超限后保留的字符数
@@ -338,6 +344,33 @@ def _enqueue_notify(item: dict) -> None:
     _ensure_notify_worker()
 
 
+async def _post_alert(path: str) -> bool:
+    """尽力而为地发一次视觉提示；任何失败只记日志，不抛出。"""
+    if not PI_ALERT_URL:
+        return False
+    url = PI_ALERT_URL.rstrip("/") + path
+    for attempt in range(1, ALERT_ATTEMPTS + 1):
+        try:
+            async with httpx.AsyncClient(timeout=ALERT_TIMEOUT_SECS) as client:
+                resp = await client.post(url)
+            if resp.status_code == 200:
+                logger.info("alert 已发送: %s", path)
+                return True
+            logger.warning("alert 非 200 (%d): %s", resp.status_code, path)
+            return False
+        except Exception as e:
+            logger.warning("alert 第 %d/%d 次失败: %s: %s",
+                           attempt, ALERT_ATTEMPTS, type(e).__name__, e)
+    return False
+
+
+def _spawn_alert(path: str) -> None:
+    """fire-and-forget：不阻塞任务收尾/工具响应。"""
+    if not PI_ALERT_URL:
+        return
+    asyncio.create_task(_post_alert(path))
+
+
 def _complete_task(desc: str, ok: bool, output: str) -> None:
     """把任务结果写入队列，供 pi_check_results 消费；有推送配置时同时推送。
 
@@ -360,9 +393,9 @@ def _complete_task(desc: str, ok: bool, output: str) -> None:
     # 日志只截取前 40 个字符，避免超长描述刷屏。
     status = "OK" if ok else "FAIL"
     logger.info("task done [%s][%s]: %s", result_type, status, desc[:40])
-    # 用户 pi_stop 主动终止的任务不推送（用户自己停的，不打扰）。
+    # 用户 pi_stop 主动终止的任务不提示（用户自己停的，不打扰）。
     if not (not ok and output == "任务已被用户终止"):
-        _enqueue_notify(item)
+        _spawn_alert("/alert")
 
 
 def _reset_runtime_state(gen: int | None = None) -> None:
@@ -626,6 +659,8 @@ async def pi_check_results() -> str:
     """
     global _results_check_seq
     _results_check_seq += 1
+    # 用户问过 = 看过：熄灭设备提示（不阻塞工具响应）。
+    _spawn_alert("/alert/clear")
     if not _results:
         return "暂时没有完成的任务"
 
@@ -1189,6 +1224,7 @@ if __name__ == "__main__":
     logger.info("  PI_EXTRA_ARGS=%s", PI_EXTRA_ARGS)
     logger.info("  PI_SYNC_TIMEOUT=%ds", PI_SYNC_TIMEOUT)
     logger.info("  PI_NOTIFY_URL=%s", PI_NOTIFY_URL or "(disabled)")
+    logger.info("  PI_ALERT_URL=%s", PI_ALERT_URL or "(disabled)")
 
     # 在后台线程启动 uvicorn，服务 HTTP 端点（端口 8787）
     def run_http_server():
