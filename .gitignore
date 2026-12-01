@@ -13,6 +13,7 @@ mcp_config.json
 # IDE
 .vscode/
 .idea/
+.qoder/
 *.swp
 *.swo
 *~
