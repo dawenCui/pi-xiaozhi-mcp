@@ -113,7 +113,7 @@ def log_bridge_event(event: str, message: str) -> None:
 | 工具名 | 模式 | 说明 |
 |---|---|---|
 | `pi_ask(task)` | 同步优先，超时转异步 | 统一入口（同步等待默认 4 秒，可配 `PI_SYNC_TIMEOUT`） |
-| `pi_check_results()` | 同步 | FIFO 取下一个后台完成结果 |
+| `pi_check_results()` | 同步 | 取最近 5 条后台完成结果（标记已处理） |
 | `pi_status()` | 同步 | Pi 可用性 + 队列状态 |
 | `pi_stop()` | 同步 | 终止当前任务并释放锁 |
 
@@ -157,7 +157,7 @@ def log_bridge_event(event: str, message: str) -> None:
 - `pi_ask`：pi 命令不存在、非零退出码、空输出、长输出截断
 - `pi_ask`：超时转后台后 busy 保持、新指令被拒绝（全程互斥）
 - `pi_ask`：同步结果不入队
-- `pi_check_results`：FIFO 消费、长结果截断
+- `pi_check_results`：最近 5 条批量返回、标记已处理、长结果截断
 - `pi_status`：命令不存在、版本检查超时、非零退出码、空版本、待取结果计数
 - `_run_pi_sync`：超时返回 `__TIMEOUT__` 且不杀进程；长 prompt 日志截断
 - `_wait_for_proc`：正常结束 / 非零退出
