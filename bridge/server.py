@@ -15,7 +15,7 @@
   PI_WORKDIR     — pi 工作目录（默认 ~）
   PI_EXTRA_ARGS  — pi 额外参数（如 --model deepseek/deepseek-v4-pro）
   PI_SYNC_TIMEOUT — 同步等待秒数（默认 4）
-  PI_NOTIFY_URL  — 后台任务完成推送到设备的 URL（默认空 = 关闭）
+  PI_ALERT_URL   — 设备基础 URL（静默提示 /alert /alert/clear；默认空 = 关闭）
 """
 # 让所有类型注解（如 list[str]、X | None）都按"字符串"处理，不急着求值；
 # 这样可以在类/函数定义之前引用还未定义的名称，也能用新语法。
@@ -92,18 +92,6 @@ PI_SYNC_TIMEOUT = _env_int("PI_SYNC_TIMEOUT", 4, 1)
 # 同步超时转后台后，后台最多再等这么久；再超时就杀掉，防止孤儿进程长期占锁。
 ASYNC_TIMEOUT_SECS = 300
 
-# 任务完成推送通道：后台任务结束后 POST 到设备，由设备转交小智云出声。
-# 为空表示关闭（默认）；配成完整 URL（如 http://192.168.3.163:8888/notify）才启用。
-PI_NOTIFY_URL = os.environ.get("PI_NOTIFY_URL", "")
-
-NOTIFY_TIMEOUT_SECS = 5        # 单次推送的 HTTP 超时
-NOTIFY_TRIGGER_MAX_BYTES = 40  # 触发语字节上限：云端 detect 通道只接受短唤醒语（103 字节即被拒）
-NOTIFY_MAX_ATTEMPTS = 5        # 网络错误的最大尝试次数
-NOTIFY_BUSY_MAX_ATTEMPTS = 9   # 409 单独预算：20s × 9 ≈ 3 分钟（Speaking 窗口短；电台会被固件打断，不再长期 409）
-NOTIFY_RETRY_DELAY_SECS = 20   # 重试间隔
-NOTIFY_CONFIRM_TIMEOUT_SECS = 90  # 等云端调 pi_check_results 的确认窗口（实测云端延迟可达 66s）
-NOTIFY_CONFIRM_ATTEMPTS = 2    # 触发语最多发送次数：未确认就重发一次
-
 # 静默提示：任务完成点亮设备铃铛+琥珀灯。填设备基础 URL
 # （如 http://192.168.3.163:8888），代码自行拼 /alert 与 /alert/clear；空=关闭。
 PI_ALERT_URL = os.environ.get("PI_ALERT_URL", "")
@@ -152,13 +140,10 @@ _stop_requested_gen = 0
 # 保存后台任务引用，避免 create_task 返回的 task 被 GC 导致收尾丢失。
 _background_tasks: set[asyncio.Task] = set()
 
-# FIFO 结果队列：保存任务结果和通知，供 pi_check_results 消费。
-# 每个元素: {"type": str, "desc": str, "output": str, "ok": bool, "processed": bool, "notified": bool}
+# FIFO 结果队列：保存任务结果，供 pi_check_results 消费。
+# 每个元素: {"type": str, "desc": str, "output": str, "ok": bool, "processed": bool}
 _results: collections.deque[dict] = collections.deque()
 
-# 推送队列与 worker：单设备单队列，FIFO 串行投递（首次入队时懒创建）。
-_notify_queue: asyncio.Queue | None = None
-_notify_worker_task: asyncio.Task | None = None
 MAX_RESULTS = 100  # 队列最大容量
 
 
@@ -205,145 +190,6 @@ def _ensure_capacity() -> None:
         _results.popleft()
 
 
-def _clip_bytes(text: str, limit: int) -> str:
-    """按 UTF-8 字节数截断，且不切坏多字节字符。"""
-    data = text.encode("utf-8")
-    if len(data) <= limit:
-        return text
-    return data[:limit].decode("utf-8", errors="ignore")
-
-
-# 云端每调用一次 pi_check_results 递增；通知投递靠它确认真的被处理。
-_results_check_seq = 0
-
-
-def _build_notify_text(item: dict) -> str:
-    """构造推送触发语（≤ 40 字节）。
-
-    云端 detect 通道把文本当唤醒词校验：短句能通过，长文被拒（实测
-    103 字节即报 "Detect is only for wake words"）。所以只发一句短触发语，
-    正文由小智调 pi_check_results 取回后用自己语气播报。
-    """
-    if item["type"] == "result":
-        text = "小智，Pai 的后台任务完成了" if item["ok"] else "小智，Pai 的后台任务失败了"
-    elif item["type"] == "decide":
-        text = "小智，Pai 在等我做决定"
-    elif item["type"] == "permission":
-        text = "小智，Pai 需要我授权"
-    else:  # clarify
-        text = "小智，Pai 需要我补充信息"
-    return _clip_bytes(text, NOTIFY_TRIGGER_MAX_BYTES)
-
-
-async def _wait_for_results_check(after_seq: int, timeout: float) -> bool:
-    """等云端调用 pi_check_results（序号比投递前前进）来确认通知已处理。"""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while loop.time() < deadline:
-        if _results_check_seq > after_seq:
-            return True
-        await asyncio.sleep(0.2)
-    return _results_check_seq > after_seq
-
-
-async def _deliver_notify(client, item: dict) -> bool:
-    """投递单条通知：短触发语 + 送达确认 + 重试预算。
-
-    200 只说明设备已接收（InjectNotification 成功）；还要等云端因这条
-    触发语调用 pi_check_results 才算真送达，未确认就重发触发语，最多
-    NOTIFY_CONFIRM_ATTEMPTS 次。409（Speaking 中）与网络错误各有独立预算。
-    """
-    text = _build_notify_text(item)
-    errors = 0
-    busy = 0
-    rounds = 0
-    while (rounds < NOTIFY_CONFIRM_ATTEMPTS
-           and errors < NOTIFY_MAX_ATTEMPTS
-           and busy < NOTIFY_BUSY_MAX_ATTEMPTS):
-        baseline = _results_check_seq
-        try:
-            resp = await client.post(
-                PI_NOTIFY_URL,
-                content=text.encode("utf-8"),
-                headers={"Content-Type": "text/plain; charset=utf-8"},
-            )
-        except Exception as e:
-            errors += 1
-            logger.warning(
-                "notify 第 %d/%d 次失败: %s: %s",
-                errors, NOTIFY_MAX_ATTEMPTS, type(e).__name__, e,
-            )
-        else:
-            if resp.status_code == 200:
-                rounds += 1
-                # 设备已接收并打断电台；立即停推流，防止自动重连抢回设备
-                await _stop_radio_push_after_notify()
-                if await _wait_for_results_check(baseline, NOTIFY_CONFIRM_TIMEOUT_SECS):
-                    item["notified"] = True
-                    logger.info("notify 送达确认 [%d/%d]: %s",
-                                rounds, NOTIFY_CONFIRM_ATTEMPTS, text[:40])
-                    return True
-                logger.warning(
-                    "notify 未确认（云端未调 pi_check_results），重发触发语 [%d/%d]",
-                    rounds, NOTIFY_CONFIRM_ATTEMPTS,
-                )
-                continue  # 立即重发，不占等待
-            if resp.status_code == 409:
-                busy += 1
-                logger.info("notify 设备忙(409)，稍后重试 [%d/%d]", busy, NOTIFY_BUSY_MAX_ATTEMPTS)
-            else:
-                logger.warning("notify 放弃：HTTP %d: %s", resp.status_code, text[:40])
-                return False
-        if errors < NOTIFY_MAX_ATTEMPTS and busy < NOTIFY_BUSY_MAX_ATTEMPTS:
-            await asyncio.sleep(NOTIFY_RETRY_DELAY_SECS)
-    logger.warning(
-        "notify 放弃（未确认 %d/%d，网络错误 %d/%d，设备忙 %d/%d）: %s",
-        rounds, NOTIFY_CONFIRM_ATTEMPTS,
-        errors, NOTIFY_MAX_ATTEMPTS, busy, NOTIFY_BUSY_MAX_ATTEMPTS, text[:40],
-    )
-    return False
-
-
-async def _notify_worker(queue: asyncio.Queue) -> None:
-    """常驻推送 worker：串行投递；收到 None 哨兵退出（测试用）。"""
-    async with httpx.AsyncClient(timeout=NOTIFY_TIMEOUT_SECS) as client:
-        while True:
-            item = await queue.get()
-            if item is None:
-                return
-            try:
-                await _deliver_notify(client, item)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("notify worker 异常")
-            finally:
-                queue.task_done()
-
-
-def _get_notify_queue() -> asyncio.Queue:
-    """取（或懒创建）推送队列；队列与 worker 分离，便于独立测试。"""
-    global _notify_queue
-    if _notify_queue is None:
-        _notify_queue = asyncio.Queue()
-    return _notify_queue
-
-
-def _ensure_notify_worker() -> None:
-    """懒创建推送 worker（首次入队时调用，确保在事件循环内）。"""
-    global _notify_worker_task
-    if _notify_worker_task is None or _notify_worker_task.done():
-        _notify_worker_task = asyncio.create_task(_notify_worker(_get_notify_queue()))
-
-
-def _enqueue_notify(item: dict) -> None:
-    """把完成结果放入推送队列（未配置 PI_NOTIFY_URL 时直接跳过）。"""
-    if not PI_NOTIFY_URL:
-        return
-    _get_notify_queue().put_nowait(item)
-    _ensure_notify_worker()
-
-
 async def _post_alert(path: str) -> bool:
     """尽力而为地发一次视觉提示；任何失败只记日志，不抛出。"""
     if not PI_ALERT_URL:
@@ -387,7 +233,6 @@ def _complete_task(desc: str, ok: bool, output: str) -> None:
         "output": output,
         "ok": ok,
         "processed": False,
-        "notified": False,
     }
     _results.append(item)
     # 日志只截取前 40 个字符，避免超长描述刷屏。
@@ -657,8 +502,6 @@ async def pi_check_results() -> str:
     把问题完整转述给用户并等待回答；用户回答后调用 pi_ask，把原任务、
     问题原文和用户回答一起传入。
     """
-    global _results_check_seq
-    _results_check_seq += 1
     # 用户问过 = 看过：熄灭设备提示（不阻塞工具响应）。
     _spawn_alert("/alert/clear")
     if not _results:
@@ -1173,29 +1016,6 @@ async def radio_stop():
     return {"status": "stopped"}
 
 
-async def _stop_radio_push_after_notify() -> None:
-    """设备接收通知后主动停掉电台推流。
-
-    推流任务断线后 2 秒会自动重连，不停的话被打断的电台会重新抢回设备、
-    盖掉云端播报。
-    """
-    global _current_radio_key, _current_radio_stream_url, _push_task, _push_target_url
-
-    if _push_task is not None and not _push_task.done():
-        _kill_current_ffmpeg()
-        _push_task.cancel()
-        try:
-            await _push_task
-        except asyncio.CancelledError:
-            pass
-    if _push_task is not None or _current_radio_key is not None:
-        logger.info("notify 送达后停止电台推流")
-    _current_radio_key = None
-    _current_radio_stream_url = None
-    _push_task = None
-    _push_target_url = None
-
-
 @http_app.get("/radio/status")
 async def radio_status():
     """GET /radio/status：当前电台状态。"""
@@ -1223,7 +1043,6 @@ if __name__ == "__main__":
     logger.info("  PI_WORKDIR=%s", PI_WORKDIR)
     logger.info("  PI_EXTRA_ARGS=%s", PI_EXTRA_ARGS)
     logger.info("  PI_SYNC_TIMEOUT=%ds", PI_SYNC_TIMEOUT)
-    logger.info("  PI_NOTIFY_URL=%s", PI_NOTIFY_URL or "(disabled)")
     logger.info("  PI_ALERT_URL=%s", PI_ALERT_URL or "(disabled)")
 
     # 在后台线程启动 uvicorn，服务 HTTP 端点（端口 8787）

@@ -37,15 +37,7 @@ def reset_server_state():
     server._generation = 0
     server._stop_requested_gen = 0
     server._background_tasks.clear()
-    # 推送通道状态：取消遗留 worker，清空队列引用
-    worker = getattr(server, "_notify_worker_task", None)
-    if worker is not None:
-        worker.cancel()
-    server._notify_worker_task = None
-    server._notify_queue = None
-    # 送达确认计数（云端每次调 pi_check_results 递增）
-    server._results_check_seq = 0
-    # 电台推流状态（通知送达后会主动停推流）
+    # 电台推流状态
     push = getattr(server, "_push_task", None)
     if push is not None:
         push.cancel()
