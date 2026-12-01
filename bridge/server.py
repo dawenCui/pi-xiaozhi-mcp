@@ -6,7 +6,7 @@
 
 工具清单:
   pi_ask(task)        — 同步优先，超时自动转异步；统一入口
-  pi_check_results()  — FIFO 取下一个已完成结果
+  pi_check_results()  — 取最近 5 条已完成结果（标记已处理）
   pi_status()         — Pi 可用性 + 任务队列状态
   pi_stop()           — 终止当前任务并释放锁，让 Pi 回到空闲
 
@@ -140,7 +140,7 @@ _stop_requested_gen = 0
 # 保存后台任务引用，避免 create_task 返回的 task 被 GC 导致收尾丢失。
 _background_tasks: set[asyncio.Task] = set()
 
-# FIFO 结果队列：保存任务结果，供 pi_check_results 消费。
+# 结果队列：保存后台任务结果，供 pi_check_results 读取（取最近 5 条）。
 # 每个元素: {"type": str, "desc": str, "output": str, "ok": bool, "processed": bool}
 _results: collections.deque[dict] = collections.deque()
 
@@ -210,9 +210,20 @@ async def _post_alert(path: str) -> bool:
     return False
 
 
+def _radio_active() -> bool:
+    """电台推流任务存活期间为 True。
+
+    播放本身不是需要通知的任务，播放期间 alert 一律不发，避免打扰设备。
+    """
+    return _push_task is not None and not _push_task.done()
+
+
 def _spawn_alert(path: str) -> None:
     """fire-and-forget：不阻塞任务收尾/工具响应。"""
     if not PI_ALERT_URL:
+        return
+    if _radio_active():
+        logger.debug("alert 已抑制（电台播放中）: %s", path)
         return
     asyncio.create_task(_post_alert(path))
 
@@ -498,6 +509,7 @@ async def pi_check_results() -> str:
     """检查 Pi 后台任务是否完成，取最近 5 条结果，标记为已处理。
 
     从队列尾部取最近 5 条，标记 processed=True，返回内容。
+    已返回的条目保留在队列中（不删除），重复调用会重复返回同样的内容。
     若返回内容包含 [DECIDE]/[PERMISSION]/[CLARIFY]，说明 Pi 在等用户输入：
     把问题完整转述给用户并等待回答；用户回答后调用 pi_ask，把原任务、
     问题原文和用户回答一起传入。

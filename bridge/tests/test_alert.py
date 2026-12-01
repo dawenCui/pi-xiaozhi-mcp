@@ -1,5 +1,7 @@
 """静默提示（/alert、/alert/clear）单测。"""
 
+import asyncio
+
 import pytest
 
 import bridge.server as server
@@ -113,3 +115,62 @@ async def test_check_results_spawns_clear(monkeypatch, reset_server_state):
     monkeypatch.setattr(server, "_spawn_alert", lambda path: spawned.append(path))
     await server.pi_check_results()
     assert spawned == ["/alert/clear"]
+
+
+# ── 电台播放期间抑制 alert ─────────────────────────────────────────
+
+async def _flush_tasks() -> None:
+    """让 _spawn_alert 派发的后台任务跑完。"""
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_spawn_alert_suppressed_while_radio_active(monkeypatch, reset_server_state):
+    """/alert 在电台推流期间被抑制，不发 HTTP 请求。"""
+    monkeypatch.setattr(server, "PI_ALERT_URL", "http://device:8888")
+    FakeAsyncClient.script = [FakeResponse(200)]
+    radio_task = asyncio.create_task(asyncio.sleep(60))
+    server._push_task = radio_task
+    try:
+        server._spawn_alert("/alert")
+        await _flush_tasks()
+        assert FakeAsyncClient.requests == []
+    finally:
+        radio_task.cancel()
+        try:
+            await radio_task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_spawn_alert_clear_suppressed_while_radio_active(monkeypatch, reset_server_state):
+    """/alert/clear 在电台推流期间同样被抑制。"""
+    monkeypatch.setattr(server, "PI_ALERT_URL", "http://device:8888")
+    FakeAsyncClient.script = [FakeResponse(200)]
+    radio_task = asyncio.create_task(asyncio.sleep(60))
+    server._push_task = radio_task
+    try:
+        server._spawn_alert("/alert/clear")
+        await _flush_tasks()
+        assert FakeAsyncClient.requests == []
+    finally:
+        radio_task.cancel()
+        try:
+            await radio_task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_spawn_alert_resumes_after_radio_stops(monkeypatch, reset_server_state):
+    """电台推流任务结束后 alert 恢复发送。"""
+    monkeypatch.setattr(server, "PI_ALERT_URL", "http://device:8888")
+    FakeAsyncClient.script = [FakeResponse(200)]
+    radio_task = asyncio.create_task(asyncio.sleep(0))
+    await radio_task  # 已完成（模拟推流结束）
+    server._push_task = radio_task
+    server._spawn_alert("/alert")
+    await _flush_tasks()
+    assert FakeAsyncClient.requests == ["http://device:8888/alert"]
