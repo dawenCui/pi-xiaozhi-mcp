@@ -1,5 +1,6 @@
 """Tests for bridge/server.py MCP server."""
 import asyncio
+import logging
 from unittest.mock import patch
 
 import pytest
@@ -666,8 +667,8 @@ def test_env_int_clamps_and_falls_back(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_pi_sync_truncates_logged_prompt(mock_subprocess_exec, mock_pi_process, caplog):
-    """长 prompt 只写预览到 INFO，完整内容降到 DEBUG。"""
+async def test_run_pi_sync_logs_full_prompt_in_qa_record(mock_subprocess_exec, mock_pi_process, caplog):
+    """pi input 保留 200 字预览；完整问题出现在问答记录（均为 INFO）。"""
     import logging
 
     from bridge.server import _run_pi_sync
@@ -681,8 +682,10 @@ async def test_run_pi_sync_truncates_logged_prompt(mock_subprocess_exec, mock_pi
 
     messages = [r.getMessage() for r in caplog.records]
     joined = "\n".join(messages)
-    assert long_prompt not in joined
+    # 预览行仍然截断到 200 字
     assert ("长" * 200) in joined
+    # 完整问题出现在问答记录里
+    assert f"[问] {long_prompt}" in joined
 
 
 @pytest.mark.asyncio
@@ -795,3 +798,35 @@ def test_ensure_capacity_drops_oldest(reset_server_state):
     # Oldest should be dropped
     assert len(_results) == MAX_RESULTS
     assert _results[0]["desc"] == "task1"  # task0 was dropped
+
+
+# ── 问答记录日志 ──────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_sync_ask_reply_logged_together(mock_subprocess_exec, mock_pi_process, reset_server_state, caplog):
+    """同步路径：日志里有一条记录同时包含用户问题与 pi 答复。"""
+    caplog.set_level(logging.INFO, logger="pi-mcp")
+
+    from bridge.server import pi_ask
+
+    await pi_ask("今天天气怎么样")
+
+    paired = [r.getMessage() for r in caplog.records if "问答记录" in r.getMessage()]
+    assert len(paired) == 1
+    assert "[问] 今天天气怎么样" in paired[0]
+    assert "[答] test output" in paired[0]
+
+
+@pytest.mark.asyncio
+async def test_background_ask_reply_logged_together(reset_server_state, caplog):
+    """后台路径：任务完成后日志里同样有问答配对记录。"""
+    caplog.set_level(logging.INFO, logger="pi-mcp")
+
+    from bridge.server import _complete_task
+
+    _complete_task("写一篇作文", True, "作文内容")
+
+    paired = [r.getMessage() for r in caplog.records if "问答记录" in r.getMessage()]
+    assert len(paired) == 1
+    assert "[问] 写一篇作文" in paired[0]
+    assert "[答] 作文内容" in paired[0]

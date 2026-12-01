@@ -249,6 +249,8 @@ def _complete_task(desc: str, ok: bool, output: str) -> None:
     # 日志只截取前 40 个字符，避免超长描述刷屏。
     status = "OK" if ok else "FAIL"
     logger.info("task done [%s][%s]: %s", result_type, status, desc[:40])
+    # 问答配对记录：完整问题 + 完整结果，便于事后对账。
+    logger.info("问答记录:\n[问] %s\n[答] %s", desc, output)
     # 用户 pi_stop 主动终止的任务不提示（用户自己停的，不打扰）。
     if not (not ok and output == "任务已被用户终止"):
         _spawn_alert("/alert")
@@ -383,6 +385,8 @@ async def _run_pi_sync(
 
     # 进程已经结束：统一用 _decode_result 解释退出码和输出。
     ok, text = _decode_result(proc, stdout, stderr, gen)
+    # 问答配对记录：完整问题 + 完整结果，便于事后对账。
+    logger.info("问答记录:\n[问] %s\n[答] %s", prompt, text)
     if ok:
         # 成功就记录完整输出（同步任务输出通常不长，方便排查）。
         logger.info("pi output:\n%s", text)
